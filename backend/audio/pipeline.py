@@ -25,6 +25,7 @@ import sounddevice as sd
 import torch
 
 from audio.dsp_chain import EffectChain, MicNoiseGate
+from audio import system_default_mic
 from ddsp_engine.engine import DDSPNotFoundError, DDSPVoice
 from ddsp_engine.loader import ModelLoadError as DDSPModelLoadError
 from ddsp_engine.streaming import DDSPRealtimeConverter
@@ -350,6 +351,13 @@ class AudioPipeline:
         self._input_stream.start()
         self._output_stream.start()
 
+        # Best-effort: only meaningful for live mic capture (not
+        # start_from_file, which never touches a real microphone), and never
+        # allowed to fail this method — see system_default_mic's docstring
+        # for why apps like WhatsApp's voice-message recorder need this on
+        # top of picking CABLE Output explicitly as their call mic.
+        system_default_mic.switch_to("CABLE Output")
+
     def start_from_file(
         self, file_path: str, output_device: int, monitor_device: int | None = None
     ) -> None:
@@ -458,6 +466,12 @@ class AudioPipeline:
             self._monitor_resampler = None
 
     def stop(self) -> None:
+        # Only live mic sessions (start(), which opens _input_stream) switch
+        # the system default recording device in the first place —
+        # start_from_file() never touches a real mic, so nothing to restore
+        # there. Captured before the loop below clears _input_stream.
+        was_live_mic = self._input_stream is not None
+
         self._running.clear()
         if self._file_feeder_thread is not None:
             self._file_feeder_thread.join(timeout=2.0)
@@ -474,6 +488,9 @@ class AudioPipeline:
         self._out_resampler = None
         self.using_file_input = False
         self.disable_monitor()
+
+        if was_live_mic:
+            system_default_mic.restore()
 
     # -- callbacks / worker ------------------------------------------------
 
