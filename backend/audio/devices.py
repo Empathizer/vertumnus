@@ -31,12 +31,45 @@ def list_devices() -> list[DeviceInfo]:
     return devices
 
 
+# Windows exposes the same physical device multiple times, once per host API,
+# under the IDENTICAL display name -- e.g. a laptop's combined mic array shows
+# up three times as "Varios micrófonos (...)": once via MME, once via
+# DirectSound, once via WASAPI. MME frequently opens fine as mono but returns
+# pure silence for these combined-array virtual endpoints (a known Windows/
+# Intel-Smart-Sound-Technology quirk, confirmed empirically), and WASAPI often
+# refuses anything but the device's full native channel count (we don't
+# downmix). DirectSound reliably captures real mono audio for these devices,
+# so prefer it; MME ranks last since it's the one most often silently broken
+# here. Only affects devices with a duplicate name -- devices with a unique
+# name are unaffected.
+_HOST_API_PRIORITY = ["Windows DirectSound", "Windows WASAPI", "MME", "Windows WDM-KS"]
+
+
+def _host_api_rank(host_api: str) -> int:
+    try:
+        return _HOST_API_PRIORITY.index(host_api)
+    except ValueError:
+        return len(_HOST_API_PRIORITY)
+
+
+def _dedup_by_name(devices: list[DeviceInfo]) -> list[DeviceInfo]:
+    best: dict[str, DeviceInfo] = {}
+    order: list[str] = []
+    for d in devices:
+        if d.name not in best:
+            best[d.name] = d
+            order.append(d.name)
+        elif _host_api_rank(d.host_api) < _host_api_rank(best[d.name].host_api):
+            best[d.name] = d
+    return [best[name] for name in order]
+
+
 def list_input_devices() -> list[DeviceInfo]:
-    return [d for d in list_devices() if d.max_input_channels > 0]
+    return _dedup_by_name([d for d in list_devices() if d.max_input_channels > 0])
 
 
 def list_output_devices() -> list[DeviceInfo]:
-    return [d for d in list_devices() if d.max_output_channels > 0]
+    return _dedup_by_name([d for d in list_devices() if d.max_output_channels > 0])
 
 
 def print_devices() -> None:

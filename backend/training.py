@@ -30,6 +30,7 @@ import librosa
 import numpy as np
 import os
 import soundfile as sf
+import torch
 import yaml
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -223,6 +224,30 @@ class TrainingManager:
         config["data"]["train_path"] = str(data_dir / "train")
         config["data"]["valid_path"] = str(data_dir / "val")
         config["env"]["expdir"] = str(exp_dir)
+        # configs/reflow.yaml hardcodes device: cuda (the tool assumes GPU
+        # training). Unlike preprocess.py (which takes its own -d/--device
+        # CLI flag and ignores this key), train_reflow.py reads args.device
+        # straight from this config with no override anywhere -- so on a
+        # CPU-only machine it was calling torch.cuda.set_device() and
+        # crashing with "module 'torch._C' has no attribute
+        # '_cuda_setDevice'" (confirmed empirically), never even reaching
+        # the actual training loop. Match whatever device this backend
+        # itself is running inference on.
+        config["device"] = "cuda" if torch.cuda.is_available() else "cpu"
+        if not torch.cuda.is_available():
+            # configs/reflow.yaml also hardcodes train.amp_dtype: fp16 (a
+            # GPU-only mixed-precision choice). On CPU that made
+            # solver.py's autocast(device_type='cpu', dtype=torch.float16)
+            # path run real ops in float16, and PyTorch's CPU backend
+            # doesn't implement several of them at all for half precision --
+            # confirmed empirically with "NotImplementedError: exp_vml_cpu
+            # not implemented for 'ComplexHalf'" the moment the harmonic
+            # synthesis step ran. fp32 skips autocast entirely (see the
+            # `if dtype == torch.float32` branch in solver.py's train loop),
+            # which is the only value guaranteed not to hit a CPU kernel gap
+            # like this one -- slower than fp16 would be on a GPU, but nothing
+            # on this machine benefits from fp16 anyway (no Tensor Cores).
+            config["train"]["amp_dtype"] = "fp32"
         # Matches RVC's prior behavior (save_every_epoch == total_epoch: a
         # single checkpoint at the very end), kept simple and predictable.
         target = max(1, epochs)
@@ -259,8 +284,20 @@ class TrainingManager:
             config_path = self._write_generated_config(exp_name, epochs)
 
             self._emit(on_progress, "preprocess", "Extracting pitch/units/volume features...", 0.05)
+            # -j 1: ddsp_training's preprocess.py defaults to a
+            # ProcessPoolExecutor with 2 worker processes. On Windows that
+            # pool uses the 'spawn' start method, which pickles this whole
+            # process's config/device args to hand to each worker — and that
+            # pickling step reliably crashes here with a cryptic
+            # "TypeError: 'NoneType' object is not callable" inside
+            # multiprocessing's reduction.dump, confirmed empirically on this
+            # machine. Forcing single-process preprocessing sidesteps
+            # spawn/pickling entirely; slower for a large dataset, but for
+            # the short recordings this app trains from the difference is
+            # seconds, not worth the reliability cost of debugging Windows
+            # ProcessPoolExecutor internals.
             self._run_step(
-                [py, "preprocess.py", "-c", str(config_path)],
+                [py, "preprocess.py", "-c", str(config_path), "-j", "1"],
                 cwd=DDSP_TOOL_DIR,
             )
 
