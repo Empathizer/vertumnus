@@ -166,6 +166,40 @@ class AudioPipeline:
         self.on_file_finished = None  # optional callback, set by the server layer
         self.using_file_input = False
 
+    def _open_resampled_input(
+        self, device: int, processing_samplerate: int, processing_blocksize: int
+    ) -> tuple[sd.InputStream, int]:
+        """Opens an InputStream at the device's own actual sample rate
+        (queried live, not assumed) instead of forcing processing_samplerate
+        on it — some devices flatly refuse anything else. Confirmed
+        empirically: Bluetooth Hands-Free Profile mics (bthhfenum.sys) only
+        support their own low native rate (~8-16kHz telephone quality, never
+        this app's 48kHz processing rate) and fail to open at all
+        ("Unanticipated host error [PaErrorCode -9999]: DirectSound error")
+        when forced to a rate they don't support. Returns the opened stream
+        alongside the device's actual rate, so the caller can resample
+        captured audio up to processing_samplerate later (done on the
+        worker thread in _worker_loop, not here in the callback -- the
+        real-time audio callback must stay allocation/computation-light,
+        same reasoning as OutputResampleBuffer resampling on push() rather
+        than in its own callback's pop())."""
+        try:
+            device_info = sd.query_devices(device)
+        except Exception as e:
+            raise PipelineError("device_not_found", f"Failed to query audio device: {e}") from e
+        device_samplerate = int(round(device_info["default_samplerate"]))
+        device_blocksize = max(
+            1, round(processing_blocksize * device_samplerate / processing_samplerate)
+        )
+        try:
+            stream = sd.InputStream(
+                device=device, channels=1, samplerate=device_samplerate,
+                blocksize=device_blocksize, dtype="float32", callback=self._input_callback,
+            )
+        except sd.PortAudioError as e:
+            raise PipelineError("device_not_found", f"Failed to open audio device: {e}") from e
+        return stream, device_samplerate
+
     def _open_resampled_output(
         self, device: int, processing_samplerate: int, processing_blocksize: int
     ) -> tuple[sd.OutputStream, OutputResampleBuffer]:
@@ -318,13 +352,9 @@ class AudioPipeline:
         elif self.mic_gate.sample_rate != samplerate:
             self.mic_gate = MicNoiseGate(sample_rate=samplerate, threshold_db=self.mic_gate.threshold_db)
 
-        try:
-            self._input_stream = sd.InputStream(
-                device=input_device, channels=1, samplerate=samplerate,
-                blocksize=blocksize, dtype="float32", callback=self._input_callback,
-            )
-        except sd.PortAudioError as e:
-            raise PipelineError("device_not_found", f"Failed to open audio device: {e}") from e
+        self._input_stream, input_device_samplerate = self._open_resampled_input(
+            input_device, samplerate, blocksize
+        )
 
         self._output_stream, self._out_resampler = self._open_resampled_output(
             output_device, samplerate, blocksize
@@ -346,7 +376,9 @@ class AudioPipeline:
         running_event.set()
         self._running = running_event
 
-        self._worker_thread = threading.Thread(target=self._worker_loop, args=(running_event,), daemon=True)
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, args=(running_event, samplerate, input_device_samplerate), daemon=True
+        )
         self._worker_thread.start()
         self._input_stream.start()
         self._output_stream.start()
@@ -406,7 +438,12 @@ class AudioPipeline:
         running_event.set()
         self._running = running_event
 
-        self._worker_thread = threading.Thread(target=self._worker_loop, args=(running_event,), daemon=True)
+        # File-fed audio is already decoded at `samplerate` (see librosa.load
+        # above) -- pass it as both the "processing" and "device" rate so
+        # _worker_loop's resample step is a no-op here.
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, args=(running_event, samplerate, samplerate), daemon=True
+        )
         self._worker_thread.start()
         self._output_stream.start()
 
@@ -518,12 +555,30 @@ class AudioPipeline:
             except queue.Full:
                 pass
 
-    def _worker_loop(self, running_event: threading.Event) -> None:
+    def _worker_loop(
+        self, running_event: threading.Event, processing_samplerate: int, device_samplerate: int
+    ) -> None:
+        needs_resample = device_samplerate != processing_samplerate
         while running_event.is_set():
             try:
                 mono = self._in_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+
+            if needs_resample:
+                # Input arrived at the mic's native rate (see
+                # _open_resampled_input) -- bring it up to the processing
+                # rate everything downstream (gate/converter/effects)
+                # expects. librosa.resample can be off by a sample or two
+                # from a chunk's "ideal" length due to rounding, and
+                # RVC/DDSP's converters expect a consistent block length, so
+                # pad/trim to the exact size instead of letting it drift.
+                target_len = round(len(mono) * processing_samplerate / device_samplerate)
+                mono = librosa.resample(mono, orig_sr=device_samplerate, target_sr=processing_samplerate).astype(np.float32)
+                if len(mono) < target_len:
+                    mono = np.pad(mono, (0, target_len - len(mono)))
+                else:
+                    mono = mono[:target_len]
 
             t0 = time.perf_counter()
             try:
