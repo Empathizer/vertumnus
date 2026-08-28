@@ -137,7 +137,11 @@ async def handle_message(ws, raw: str) -> None:
             input_device = msg["input_device"]
             output_device = msg["output_device"]
             monitor_device = msg.get("monitor_device")
-            pipeline.start(input_device, output_device, monitor_device)
+            pipeline.start(
+                input_device, output_device, monitor_device,
+                input_device_name=msg.get("input_device_name"),
+                output_device_name=msg.get("output_device_name"),
+            )
             await broadcast({"type": "status", "running": True})
 
         elif msg_type == "stop":

@@ -198,10 +198,20 @@ export default function App() {
 
   function handleStart() {
     if (inputDevice === "" || outputDevice === "") return;
+    // Device indices from PortAudio have been observed to shift between the
+    // moment this dropdown's list was fetched and the moment Start is
+    // clicked (confirmed on a machine where Bluetooth/virtual-audio devices
+    // cycling caused the whole enumeration to renumber) -- sending the name
+    // alongside the index lets the backend re-resolve to whatever device
+    // currently has that name if the index no longer points to it.
+    const inputName = inputDevices.find((d) => d.index === inputDevice)?.name;
+    const outputName = outputDevices.find((d) => d.index === outputDevice)?.name;
     client.send({
       type: "start",
       input_device: inputDevice,
+      input_device_name: inputName,
       output_device: outputDevice,
+      output_device_name: outputName,
       monitor_device: monitorEnabled && monitorDevice !== "" ? monitorDevice : null,
     });
   }

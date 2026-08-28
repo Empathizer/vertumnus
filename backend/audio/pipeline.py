@@ -28,14 +28,14 @@ import torch
 from audio import devices as devices_module
 from audio.dsp_chain import EffectChain, MicNoiseGate
 from audio import system_default_mic
-
-logger = logging.getLogger(__name__)
 from ddsp_engine.engine import DDSPNotFoundError, DDSPVoice
 from ddsp_engine.loader import ModelLoadError as DDSPModelLoadError
 from ddsp_engine.streaming import DDSPRealtimeConverter
 from rvc.engine import HubertNotFoundError, RVCVoice
 from rvc.loader import ModelLoadError
 from rvc.streaming import RealtimeConverter
+
+logger = logging.getLogger(__name__)
 
 QUEUE_MAXSIZE = 16
 DEFAULT_SAMPLE_RATE = 48000
@@ -170,6 +170,39 @@ class AudioPipeline:
         self.on_file_finished = None  # optional callback, set by the server layer
         self.using_file_input = False
 
+    def _resolve_device_index(self, device: int, expected_name: str | None, want_input: bool) -> int:
+        """PortAudio device indices have been observed to shift between when
+        the frontend fetched its device list and when Start is actually
+        clicked — confirmed on a machine where Bluetooth/virtual-audio
+        devices cycling caused the whole enumeration to renumber, so an
+        index that was correct moments earlier pointed at a totally
+        different (or nonexistent) device by the time it was used, failing
+        with a bare "Invalid device" error that gave no hint why. If the
+        device currently at `device` doesn't have the name the frontend
+        last saw there, re-resolve to whichever device CURRENTLY has that
+        exact name instead of blindly trusting the stale index. A no-op
+        (returns `device` unchanged) when expected_name isn't provided, or
+        already matches, or no current device has that name."""
+        if expected_name is None:
+            return device
+        try:
+            current_name = sd.query_devices(device)["name"]
+        except Exception:
+            current_name = None
+        if current_name == expected_name:
+            return device
+        candidates = (
+            devices_module.list_input_devices() if want_input else devices_module.list_output_devices()
+        )
+        match = next((d for d in candidates if d.name == expected_name), None)
+        if match is not None:
+            logger.warning(
+                "Device index %d no longer matches expected name %r (now %r) — re-resolved to index %d",
+                device, expected_name, current_name, match.index,
+            )
+            return match.index
+        return device
+
     def _try_open_input(
         self, device: int, processing_samplerate: int, processing_blocksize: int
     ) -> tuple[sd.InputStream, int]:
@@ -199,7 +232,8 @@ class AudioPipeline:
         return stream, device_samplerate
 
     def _open_resampled_input(
-        self, device: int, processing_samplerate: int, processing_blocksize: int
+        self, device: int, processing_samplerate: int, processing_blocksize: int,
+        expected_name: str | None = None,
     ) -> tuple[sd.InputStream, int]:
         """Tries to open `device`, and if that specific device index fails,
         automatically retries with other input devices that look like the
@@ -211,7 +245,9 @@ class AudioPipeline:
         alongside a working DirectSound/WASAPI/MME entry under a genuinely
         different display name for the SAME hardware — a user picking the
         broken one from the dropdown shouldn't have to know that or hunt for
-        the working name themselves."""
+        the working name themselves. `expected_name`, if given, first
+        re-resolves a possibly-stale index (see _resolve_device_index)."""
+        device = self._resolve_device_index(device, expected_name, want_input=True)
         try:
             device_info = sd.query_devices(device)
         except Exception as e:
@@ -252,14 +288,17 @@ class AudioPipeline:
             ) from first_error
 
     def _open_resampled_output(
-        self, device: int, processing_samplerate: int, processing_blocksize: int
+        self, device: int, processing_samplerate: int, processing_blocksize: int,
+        expected_name: str | None = None,
     ) -> tuple[sd.OutputStream, OutputResampleBuffer]:
         """Opens an OutputStream at the device's own actual sample rate
         (queried live, not assumed) and returns it paired with a resample
         buffer that converts from our internal processing rate to whatever
         that turns out to be — see OutputResampleBuffer for why this can't
         just be "open at the processing rate and trust the OS to convert."
-        """
+        `expected_name`, if given, first re-resolves a possibly-stale index
+        (see _resolve_device_index)."""
+        device = self._resolve_device_index(device, expected_name, want_input=False)
         try:
             device_info = sd.query_devices(device)
         except Exception as e:
@@ -382,7 +421,10 @@ class AudioPipeline:
 
     # -- device / stream lifecycle ---------------------------------------
 
-    def start(self, input_device: int, output_device: int, monitor_device: int | None = None) -> None:
+    def start(
+        self, input_device: int, output_device: int, monitor_device: int | None = None,
+        input_device_name: str | None = None, output_device_name: str | None = None,
+    ) -> None:
         if self._running.is_set():
             # Never open a second set of streams on top of a running one —
             # overlapping PortAudio/CoreAudio streams on the same device can
@@ -404,11 +446,11 @@ class AudioPipeline:
             self.mic_gate = MicNoiseGate(sample_rate=samplerate, threshold_db=self.mic_gate.threshold_db)
 
         self._input_stream, input_device_samplerate = self._open_resampled_input(
-            input_device, samplerate, blocksize
+            input_device, samplerate, blocksize, expected_name=input_device_name
         )
 
         self._output_stream, self._out_resampler = self._open_resampled_output(
-            output_device, samplerate, blocksize
+            output_device, samplerate, blocksize, expected_name=output_device_name
         )
 
         if monitor_device is not None:
