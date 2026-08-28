@@ -14,6 +14,7 @@ block on ML inference):
                                                                  |
   virtual mic <--[OutputStream callback: just pops the queue]--+--> monitor
 """
+import logging
 import queue
 import threading
 import time
@@ -24,8 +25,11 @@ import numpy as np
 import sounddevice as sd
 import torch
 
+from audio import devices as devices_module
 from audio.dsp_chain import EffectChain, MicNoiseGate
 from audio import system_default_mic
+
+logger = logging.getLogger(__name__)
 from ddsp_engine.engine import DDSPNotFoundError, DDSPVoice
 from ddsp_engine.loader import ModelLoadError as DDSPModelLoadError
 from ddsp_engine.streaming import DDSPRealtimeConverter
@@ -166,39 +170,86 @@ class AudioPipeline:
         self.on_file_finished = None  # optional callback, set by the server layer
         self.using_file_input = False
 
-    def _open_resampled_input(
+    def _try_open_input(
         self, device: int, processing_samplerate: int, processing_blocksize: int
     ) -> tuple[sd.InputStream, int]:
-        """Opens an InputStream at the device's own actual sample rate
-        (queried live, not assumed) instead of forcing processing_samplerate
-        on it — some devices flatly refuse anything else. Confirmed
-        empirically: Bluetooth Hands-Free Profile mics (bthhfenum.sys) only
-        support their own low native rate (~8-16kHz telephone quality, never
-        this app's 48kHz processing rate) and fail to open at all
-        ("Unanticipated host error [PaErrorCode -9999]: DirectSound error")
-        when forced to a rate they don't support. Returns the opened stream
-        alongside the device's actual rate, so the caller can resample
-        captured audio up to processing_samplerate later (done on the
-        worker thread in _worker_loop, not here in the callback -- the
-        real-time audio callback must stay allocation/computation-light,
-        same reasoning as OutputResampleBuffer resampling on push() rather
-        than in its own callback's pop())."""
-        try:
-            device_info = sd.query_devices(device)
-        except Exception as e:
-            raise PipelineError("device_not_found", f"Failed to query audio device: {e}") from e
+        """Single-attempt version of _open_resampled_input: opens one
+        specific device index at ITS OWN native sample rate (queried live,
+        not assumed) instead of forcing processing_samplerate on it — some
+        devices flatly refuse anything else (confirmed empirically:
+        Bluetooth Hands-Free Profile mics only support their own low native
+        rate, never this app's 48kHz processing rate). Raises sd.PortAudioError
+        on failure (caller decides whether to retry with a different device or
+        give up); returns the opened stream alongside the device's actual
+        rate so the caller can resample captured audio up to
+        processing_samplerate later (done on the worker thread in
+        _worker_loop, not here in the callback — the real-time audio
+        callback must stay allocation/computation-light, same reasoning as
+        OutputResampleBuffer resampling on push() rather than in its own
+        callback's pop())."""
+        device_info = sd.query_devices(device)
         device_samplerate = int(round(device_info["default_samplerate"]))
         device_blocksize = max(
             1, round(processing_blocksize * device_samplerate / processing_samplerate)
         )
-        try:
-            stream = sd.InputStream(
-                device=device, channels=1, samplerate=device_samplerate,
-                blocksize=device_blocksize, dtype="float32", callback=self._input_callback,
-            )
-        except sd.PortAudioError as e:
-            raise PipelineError("device_not_found", f"Failed to open audio device: {e}") from e
+        stream = sd.InputStream(
+            device=device, channels=1, samplerate=device_samplerate,
+            blocksize=device_blocksize, dtype="float32", callback=self._input_callback,
+        )
         return stream, device_samplerate
+
+    def _open_resampled_input(
+        self, device: int, processing_samplerate: int, processing_blocksize: int
+    ) -> tuple[sd.InputStream, int]:
+        """Tries to open `device`, and if that specific device index fails,
+        automatically retries with other input devices that look like the
+        same physical microphone under a different Windows audio API (see
+        devices.find_alternate_input_devices) before giving up. Confirmed
+        necessary in practice: Windows sometimes exposes one physical mic
+        exclusively via a WDM-KS entry that PortAudio's blocking/callback
+        streaming mode can never open ("Blocking API not supported yet"),
+        alongside a working DirectSound/WASAPI/MME entry under a genuinely
+        different display name for the SAME hardware — a user picking the
+        broken one from the dropdown shouldn't have to know that or hunt for
+        the working name themselves."""
+        try:
+            device_info = sd.query_devices(device)
+        except Exception as e:
+            raise PipelineError("device_not_found", f"Failed to query audio device: {e}") from e
+
+        try:
+            return self._try_open_input(device, processing_samplerate, processing_blocksize)
+        except sd.PortAudioError as first_error:
+            reference = devices_module.DeviceInfo(
+                index=device,
+                name=device_info["name"],
+                max_input_channels=device_info["max_input_channels"],
+                max_output_channels=device_info["max_output_channels"],
+                default_samplerate=device_info["default_samplerate"],
+                host_api=sd.query_hostapis(device_info["hostapi"])["name"],
+            )
+            alternates = devices_module.find_alternate_input_devices(reference, exclude_index=device)
+            logger.warning(
+                "Failed to open input device %r (%s) — trying %d alternate(s) that look like "
+                "the same microphone under a different Windows audio API",
+                reference.name, first_error, len(alternates),
+            )
+            for alt in alternates:
+                try:
+                    stream, alt_samplerate = self._try_open_input(
+                        alt.index, processing_samplerate, processing_blocksize
+                    )
+                    logger.info(
+                        "Recovered: opened %r (%s) instead of the originally selected %r (%s)",
+                        alt.name, alt.host_api, reference.name, reference.host_api,
+                    )
+                    return stream, alt_samplerate
+                except sd.PortAudioError as alt_error:
+                    logger.warning("Alternate %r (%s) also failed: %s", alt.name, alt.host_api, alt_error)
+                    continue
+            raise PipelineError(
+                "device_not_found", f"Failed to open audio device: {first_error}"
+            ) from first_error
 
     def _open_resampled_output(
         self, device: int, processing_samplerate: int, processing_blocksize: int

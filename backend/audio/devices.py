@@ -92,3 +92,45 @@ def find_device_by_name(fragment: str, want_input: bool) -> DeviceInfo | None:
         if fragment_lower in d.name.lower():
             return d
     return None
+
+
+# Generic words that appear in almost every device name and carry no
+# identifying signal on their own -- excluded so token-overlap matching
+# below keys on the vendor/model-specific parts of a name instead.
+_GENERIC_NAME_TOKENS = {
+    "microphone", "mic", "audio", "input", "output", "device", "stream",
+    "capture", "wave", "hd", "the", "in", "of", "and", "chat",
+}
+
+
+def _significant_tokens(name: str) -> set[str]:
+    import re
+    words = re.findall(r"[a-z0-9]+", name.lower())
+    return {w for w in words if w not in _GENERIC_NAME_TOKENS and len(w) >= 3}
+
+
+def find_alternate_input_devices(reference: DeviceInfo, exclude_index: int) -> list[DeviceInfo]:
+    """Other input devices likely referring to the SAME physical microphone as
+    `reference`, ranked by how likely they are to actually open successfully
+    (see _HOST_API_PRIORITY) -- used as an automatic fallback when opening
+    `reference` itself fails (see pipeline.py's _open_resampled_input).
+
+    Windows sometimes exposes one physical device under genuinely different
+    display-name strings per host API -- confirmed empirically:
+    "Microphone (Realtek(R) Audio)" (works fine via DirectSound/MME/WASAPI)
+    and "Microphone (Realtek HD Audio Mic input)" (the SAME hardware, but via
+    WDM-KS, which PortAudio's blocking/callback streaming mode flatly can't
+    open at all: "Blocking API not supported yet"). The plain exact-name
+    dedup in list_input_devices() can't catch that pairing since the names
+    genuinely differ -- this instead matches on shared distinctive
+    vendor/model tokens (here: "realtek") regardless of exact name."""
+    ref_tokens = _significant_tokens(reference.name)
+    if not ref_tokens:
+        return []
+    candidates = [
+        d for d in list_devices()
+        if d.index != exclude_index and d.max_input_channels > 0
+        and ref_tokens & _significant_tokens(d.name)
+    ]
+    candidates.sort(key=lambda d: _host_api_rank(d.host_api))
+    return candidates
