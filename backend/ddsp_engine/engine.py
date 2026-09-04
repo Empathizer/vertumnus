@@ -118,8 +118,8 @@ class DDSPVoice:
         audio: torch.Tensor,
         audio_np: np.ndarray,
         f0_up_key: int = 0,
-        infer_step: int = 30,
-        t_start: float = 0.7,
+        infer_step: int = 100,
+        t_start: float = 0.3,
         sampling_method: str = "euler",
         silence_front: float = 0.0,
     ) -> torch.Tensor:

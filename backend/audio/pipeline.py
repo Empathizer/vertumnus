@@ -207,8 +207,8 @@ class AudioPipeline:
         block_time: float | None = None,
         crossfade_time: float | None = None,
         extra_time: float | None = None,
-        infer_step: int = 30,
-        t_start: float = 0.7,
+        infer_step: int = 100,
+        t_start: float = 0.3,
         sampling_method: str = "euler",
     ) -> None:
         check_cuda_device(self.torch_device)

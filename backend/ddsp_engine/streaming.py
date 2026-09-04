@@ -40,8 +40,8 @@ class DDSPRealtimeConverter:
         crossfade_time: float = 0.04,
         extra_time: float = 1.0,
         f0_up_key: int = 0,
-        infer_step: int = 30,
-        t_start: float = 0.7,
+        infer_step: int = 100,
+        t_start: float = 0.3,
         sampling_method: str = "euler",
     ):
         self.voice = voice

@@ -180,8 +180,14 @@ async def handle_message(ws, raw: str) -> None:
                 block_time=msg.get("block_time"),
                 crossfade_time=msg.get("crossfade_time"),
                 extra_time=msg.get("extra_time"),
-                infer_step=msg.get("infer_step", 30),
-                t_start=msg.get("t_start", 0.7),
+                # infer_step=30/t_start=0.7 (DDSP-SVC reflow's own sample
+                # defaults) produced audible robotic/warbling artifacts in
+                # real-world testing -- confirmed via ddsp_engine/streaming.py's
+                # own comment that measured RTF is ~0.06 (only ~6% of the
+                # real-time budget used), so there's large headroom to trade
+                # for quality: more steps over more of the flow trajectory.
+                infer_step=msg.get("infer_step", 100),
+                t_start=msg.get("t_start", 0.3),
                 sampling_method=msg.get("sampling_method", "euler"),
             )
             await broadcast({"type": "voice_loaded", "pth_path": msg["pth_path"]})
