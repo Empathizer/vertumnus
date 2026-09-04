@@ -31,10 +31,10 @@ import pedalboard
 @dataclass
 class EffectParams:
     pitch_semitones: float = 0.0       # -12..+12
-    timbre_db: float = 0.0             # -12..+12, peak filter around 2.5kHz
-    softness_hz: float = 20000.0       # lowpass cutoff; lower = softer/darker
-    sharpness_db: float = 0.0          # 0..+12, high-shelf presence boost
-    volume_db: float = 0.0             # -24..+12
+    timbre_db: float = 0.0             # -24..+24, resonant peak (q=3) around 2.5kHz
+    softness_hz: float = 20000.0       # cascaded lowpass cutoff (24dB/oct); lower = softer/darker
+    sharpness_db: float = 0.0          # -24..+24, high-Q high-shelf, dull <-> sizzly
+    volume_db: float = 0.0             # -24..+24
     mix: float = 1.0                   # 0 = fully dry, 1 = fully wet
 
 
@@ -135,19 +135,57 @@ class MicNoiseGate:
 
 
 class EffectChain:
-    def __init__(self, sample_rate: int, crossfade_seconds: float = 0.01):
+    # pedalboard's PitchShift (Rubber Band under the hood) is run with
+    # reset=True on every chunk (see process() below — its own reset=False
+    # streaming mode produced total silence at real-time chunk sizes,
+    # confirmed empirically), so every single call starts the algorithm from
+    # a cold state. The `history` lookback given before the "real" audio in
+    # each call is Rubber Band's only chance to get past its own onset
+    # transient before we start trusting its output — 10ms was nowhere near
+    # enough for that to settle, which is a real, audible source of the
+    # buzzy/warbly "robotic" texture on top of the pitch-shift-without-
+    # formant-correction issue (see CHARACTER_PRESETS-equivalent comment in
+    # App.tsx: that part has no DSP fix, only training a real voice model
+    # does). Raised well above the old value, but still kept safely under
+    # the smallest realistic call size (DEFAULT_BLOCKSIZE=2048 samples is
+    # ~43ms at 48kHz) so the crossfade path in process() doesn't degrade to
+    # its unfiltered single-shot fallback on every call.
+    def __init__(self, sample_rate: int, crossfade_seconds: float = 0.03):
         self.sample_rate = sample_rate
         self._lock = threading.Lock()
         self.params = EffectParams()
 
+        # Q/gain-range tuned to be clearly audible without tipping into the
+        # metallic/resonant character a very high Q peak or shelf produces
+        # (a narrower filter concentrates energy unnaturally and reads as
+        # synthetic) — moderate Q keeps Timbre/Sharpness sounding like real
+        # tone-shaping rather than a ringing effect. Two cascaded
+        # LowpassFilters for Softness (LowpassFilter itself has no Q/
+        # steepness knob — pedalboard only exposes cutoff — so a single one
+        # rolls off too gently to sound like real "muffling"; cascading two
+        # doubles the rolloff to 24dB/oct, closer to how a hand-over-the-mic
+        # actually sounds).
         self._pitch = pedalboard.PitchShift(semitones=0.0)
-        self._timbre = pedalboard.PeakFilter(cutoff_frequency_hz=2500.0, gain_db=0.0, q=0.7)
-        self._softness = pedalboard.LowpassFilter(cutoff_frequency_hz=20000.0)
-        self._sharpness = pedalboard.HighShelfFilter(cutoff_frequency_hz=4000.0, gain_db=0.0)
+        self._timbre = pedalboard.PeakFilter(cutoff_frequency_hz=2500.0, gain_db=0.0, q=1.8)
+        self._softness_a = pedalboard.LowpassFilter(cutoff_frequency_hz=20000.0)
+        self._softness_b = pedalboard.LowpassFilter(cutoff_frequency_hz=20000.0)
+        self._sharpness = pedalboard.HighShelfFilter(cutoff_frequency_hz=3500.0, gain_db=0.0, q=1.0)
         self._volume = pedalboard.Gain(gain_db=0.0)
+        # Output Volume goes up to +24dB (16x amplitude) and nothing upstream
+        # of it (Timbre/Sharpness boosts included) is level-limited, so
+        # nothing was stopping the signal from massively exceeding [-1, 1]
+        # before reaching the output device — confirmed as the actual cause
+        # of harsh crackling/"robotic" noise reported at high Volume/Timbre
+        # settings, on top of (not instead of) the inherent pitch-shift
+        # artifact. A limiter (not a hard np.clip — that would add its own
+        # harsh odd-harmonic distortion) catches this regardless of what the
+        # user dials in upstream, ceiling just under full scale so normal
+        # playback is untouched.
+        self._limiter = pedalboard.Limiter(threshold_db=-1.0, release_ms=80.0)
 
         self._board = pedalboard.Pedalboard(
-            [self._pitch, self._timbre, self._softness, self._sharpness, self._volume]
+            [self._pitch, self._timbre, self._softness_a, self._softness_b, self._sharpness,
+             self._volume, self._limiter]
         )
 
         self._overlap = max(32, int(sample_rate * crossfade_seconds))
@@ -167,7 +205,8 @@ class EffectChain:
 
             self._pitch.semitones = self.params.pitch_semitones
             self._timbre.gain_db = self.params.timbre_db
-            self._softness.cutoff_frequency_hz = self.params.softness_hz
+            self._softness_a.cutoff_frequency_hz = self.params.softness_hz
+            self._softness_b.cutoff_frequency_hz = self.params.softness_hz
             self._sharpness.gain_db = self.params.sharpness_db
             self._volume.gain_db = self.params.volume_db
 

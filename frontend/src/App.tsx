@@ -28,6 +28,36 @@ const DEFAULT_EFFECTS: EffectParams = {
   noise_gate_db: -50,
 };
 
+// Pitch alone can't turn one voice into a convincing different age/gender —
+// shifting semitones with no formant compensation just sounds like a
+// chipmunk (up) or a demon (down), and pedalboard's PitchShift exposes no
+// formant-preservation option to fix that at the DSP level (checked: its
+// only parameter is `semitones`). These are deliberately kept MODEST
+// (smaller shifts than the effect sliders can go to) rather than maxing out
+// the range — the further you push pitch, the more it tips from "different
+// person" into "chipmunk/monster", and closer to human was the explicit
+// goal here over maximum drama. Genuinely natural age/gender change needs a
+// trained voice-conversion model (see the Voice Model section), not this
+// panel. Volume/Mix/Noise Gate are deliberately left untouched by these presets.
+//
+// Upward pitch shifts and downward ones are NOT symmetric here: Rubber Band
+// (pedalboard's PitchShift engine) produces more grain/artifact noise when
+// shifting UP than down, and that grain is concentrated at high frequencies
+// — confirmed by ear (Deep Man/Woman, which shift down and even CUT
+// Timbre/Sharpness, came out clean; Girl/Child, which shift up and BOOST
+// Timbre/Sharpness, came out noisy). Boosting treble on top of an
+// upward-shifted signal amplifies exactly the artifact, it doesn't add
+// clarity. So Girl/Child intentionally use much smaller Timbre/Sharpness
+// boosts than Deep Man/Woman use cuts, plus a mild Softness trim to shave
+// off the topmost, purely-artifact octave without darkening the voice.
+const CHARACTER_PRESETS: Record<string, Partial<EffectParams>> = {
+  "Deep Man": { pitch_semitones: -4, timbre_db: -8, sharpness_db: -5, softness_hz: 9000 },
+  Woman: { pitch_semitones: 2.5, timbre_db: 4, sharpness_db: 2, softness_hz: 20000 },
+  Girl: { pitch_semitones: 4.5, timbre_db: 1.5, sharpness_db: 0.5, softness_hz: 15000 },
+  Child: { pitch_semitones: 6, timbre_db: 2, sharpness_db: 1, softness_hz: 14000 },
+  Reset: { pitch_semitones: 0, timbre_db: 0, sharpness_db: 0, softness_hz: 20000 },
+};
+
 const ERROR_HELP: Record<ErrorPayload["kind"], string> = {
   model_not_found: "Check the .pth (and optional .index) path under backend/models/.",
   device_not_found: "Re-check the input/output device dropdowns — a device may have been unplugged.",
@@ -168,10 +198,20 @@ export default function App() {
 
   function handleStart() {
     if (inputDevice === "" || outputDevice === "") return;
+    // Device indices from PortAudio have been observed to shift between the
+    // moment this dropdown's list was fetched and the moment Start is
+    // clicked (confirmed on a machine where Bluetooth/virtual-audio devices
+    // cycling caused the whole enumeration to renumber) -- sending the name
+    // alongside the index lets the backend re-resolve to whatever device
+    // currently has that name if the index no longer points to it.
+    const inputName = inputDevices.find((d) => d.index === inputDevice)?.name;
+    const outputName = outputDevices.find((d) => d.index === outputDevice)?.name;
     client.send({
       type: "start",
       input_device: inputDevice,
+      input_device_name: inputName,
       output_device: outputDevice,
+      output_device_name: outputName,
       monitor_device: monitorEnabled && monitorDevice !== "" ? monitorDevice : null,
     });
   }
@@ -529,11 +569,25 @@ export default function App() {
 
       <section>
         <h2>Effects</h2>
+        <div className="row wrap">
+          {Object.entries(CHARACTER_PRESETS).map(([name, preset]) => (
+            <button key={name} onClick={() => pushEffects({ ...effects, ...preset })}>
+              {name}
+            </button>
+          ))}
+        </div>
+        <p className="hint">
+          Quick character voices, tuned to stay close to natural rather than maxed out — pushing
+          Pitch further than this starts sounding like a chipmunk or a demon rather than a real
+          person, since these sliders can't correct formants the way a trained voice model can.
+          Fine-tune from there with the sliders below, or load a real Voice Model for a genuinely
+          natural-sounding transformation.
+        </p>
         <SliderRow
           label="Pitch"
           value={effects.pitch_semitones}
-          min={-12}
-          max={12}
+          min={-24}
+          max={24}
           step={0.1}
           unit="st"
           onChange={(v) => pushEffects({ ...effects, pitch_semitones: v })}
@@ -541,8 +595,8 @@ export default function App() {
         <SliderRow
           label="Timbre"
           value={effects.timbre_db}
-          min={-12}
-          max={12}
+          min={-24}
+          max={24}
           step={0.1}
           unit="dB"
           onChange={(v) => pushEffects({ ...effects, timbre_db: v })}
@@ -550,17 +604,18 @@ export default function App() {
         <SliderRow
           label="Softness"
           value={effects.softness_hz}
-          min={500}
+          min={150}
           max={20000}
-          step={50}
+          step={10}
           unit="Hz"
+          log
           onChange={(v) => pushEffects({ ...effects, softness_hz: v })}
         />
         <SliderRow
           label="Sharpness"
           value={effects.sharpness_db}
-          min={0}
-          max={12}
+          min={-24}
+          max={24}
           step={0.1}
           unit="dB"
           onChange={(v) => pushEffects({ ...effects, sharpness_db: v })}
@@ -638,21 +693,56 @@ function SliderRow(props: {
   max: number;
   step: number;
   unit: string;
+  log?: boolean;
   onChange: (v: number) => void;
 }) {
+  const { label, value, min, max, step, unit, log, onChange } = props;
+
+  // Frequency parameters like Softness are perceived logarithmically (equal
+  // ratios sound like equal steps, not equal Hz deltas) — a plain linear
+  // range input spends most of its travel in a perceptually flat zone above
+  // ~5kHz where voice has little energy left to cut. Map the physical
+  // min..max range onto a normalized log-scaled 0..1 slider position instead
+  // so the whole range of motion produces an audible change throughout.
+  if (log) {
+    const logMin = Math.log(min);
+    const logMax = Math.log(max);
+    const toPos = (v: number) => (Math.log(Math.min(Math.max(v, min), max)) - logMin) / (logMax - logMin);
+    const fromPos = (p: number) => {
+      const raw = Math.exp(logMin + p * (logMax - logMin));
+      return Math.round(raw / step) * step;
+    };
+    return (
+      <label className="slider-row">
+        <span>
+          {label}: {value.toFixed(2)}
+          {unit}
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.001}
+          value={toPos(value)}
+          onChange={(e) => onChange(fromPos(Number(e.target.value)))}
+        />
+      </label>
+    );
+  }
+
   return (
     <label className="slider-row">
       <span>
-        {props.label}: {props.value.toFixed(2)}
-        {props.unit}
+        {label}: {value.toFixed(2)}
+        {unit}
       </span>
       <input
         type="range"
-        min={props.min}
-        max={props.max}
-        step={props.step}
-        value={props.value}
-        onChange={(e) => props.onChange(Number(e.target.value))}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
       />
     </label>
   );

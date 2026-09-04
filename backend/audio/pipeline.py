@@ -14,6 +14,7 @@ block on ML inference):
                                                                  |
   virtual mic <--[OutputStream callback: just pops the queue]--+--> monitor
 """
+import logging
 import queue
 import threading
 import time
@@ -24,13 +25,17 @@ import numpy as np
 import sounddevice as sd
 import torch
 
+from audio import devices as devices_module
 from audio.dsp_chain import EffectChain, MicNoiseGate
+from audio import system_default_mic
 from ddsp_engine.engine import DDSPNotFoundError, DDSPVoice
 from ddsp_engine.loader import ModelLoadError as DDSPModelLoadError
 from ddsp_engine.streaming import DDSPRealtimeConverter
 from rvc.engine import HubertNotFoundError, RVCVoice
 from rvc.loader import ModelLoadError
 from rvc.streaming import RealtimeConverter
+
+logger = logging.getLogger(__name__)
 
 QUEUE_MAXSIZE = 16
 DEFAULT_SAMPLE_RATE = 48000
@@ -165,15 +170,135 @@ class AudioPipeline:
         self.on_file_finished = None  # optional callback, set by the server layer
         self.using_file_input = False
 
-    def _open_resampled_output(
+    def _resolve_device_index(self, device: int, expected_name: str | None, want_input: bool) -> int:
+        """PortAudio device indices have been observed to shift between when
+        the frontend fetched its device list and when Start is actually
+        clicked — confirmed on a machine where Bluetooth/virtual-audio
+        devices cycling caused the whole enumeration to renumber, so an
+        index that was correct moments earlier pointed at a totally
+        different (or nonexistent) device by the time it was used, failing
+        with a bare "Invalid device" error that gave no hint why. If the
+        device currently at `device` doesn't have the name the frontend
+        last saw there, re-resolve to whichever device CURRENTLY has that
+        exact name instead of blindly trusting the stale index. A no-op
+        (returns `device` unchanged) when expected_name isn't provided, or
+        already matches, or no current device has that name."""
+        if expected_name is None:
+            return device
+        try:
+            current_name = sd.query_devices(device)["name"]
+        except Exception:
+            current_name = None
+        if current_name == expected_name:
+            return device
+        candidates = (
+            devices_module.list_input_devices() if want_input else devices_module.list_output_devices()
+        )
+        match = next((d for d in candidates if d.name == expected_name), None)
+        if match is not None:
+            logger.warning(
+                "Device index %d no longer matches expected name %r (now %r) — re-resolved to index %d",
+                device, expected_name, current_name, match.index,
+            )
+            return match.index
+        return device
+
+    def _try_open_input(
         self, device: int, processing_samplerate: int, processing_blocksize: int
+    ) -> tuple[sd.InputStream, int]:
+        """Single-attempt version of _open_resampled_input: opens one
+        specific device index at ITS OWN native sample rate (queried live,
+        not assumed) instead of forcing processing_samplerate on it — some
+        devices flatly refuse anything else (confirmed empirically:
+        Bluetooth Hands-Free Profile mics only support their own low native
+        rate, never this app's 48kHz processing rate). Raises sd.PortAudioError
+        on failure (caller decides whether to retry with a different device or
+        give up); returns the opened stream alongside the device's actual
+        rate so the caller can resample captured audio up to
+        processing_samplerate later (done on the worker thread in
+        _worker_loop, not here in the callback — the real-time audio
+        callback must stay allocation/computation-light, same reasoning as
+        OutputResampleBuffer resampling on push() rather than in its own
+        callback's pop())."""
+        device_info = sd.query_devices(device)
+        device_samplerate = int(round(device_info["default_samplerate"]))
+        device_blocksize = max(
+            1, round(processing_blocksize * device_samplerate / processing_samplerate)
+        )
+        stream = sd.InputStream(
+            device=device, channels=1, samplerate=device_samplerate,
+            blocksize=device_blocksize, dtype="float32", callback=self._input_callback,
+        )
+        return stream, device_samplerate
+
+    def _open_resampled_input(
+        self, device: int, processing_samplerate: int, processing_blocksize: int,
+        expected_name: str | None = None,
+    ) -> tuple[sd.InputStream, int]:
+        """Tries to open `device`, and if that specific device index fails,
+        automatically retries with other input devices that look like the
+        same physical microphone under a different Windows audio API (see
+        devices.find_alternate_input_devices) before giving up. Confirmed
+        necessary in practice: Windows sometimes exposes one physical mic
+        exclusively via a WDM-KS entry that PortAudio's blocking/callback
+        streaming mode can never open ("Blocking API not supported yet"),
+        alongside a working DirectSound/WASAPI/MME entry under a genuinely
+        different display name for the SAME hardware — a user picking the
+        broken one from the dropdown shouldn't have to know that or hunt for
+        the working name themselves. `expected_name`, if given, first
+        re-resolves a possibly-stale index (see _resolve_device_index)."""
+        device = self._resolve_device_index(device, expected_name, want_input=True)
+        try:
+            device_info = sd.query_devices(device)
+        except Exception as e:
+            raise PipelineError("device_not_found", f"Failed to query audio device: {e}") from e
+
+        try:
+            return self._try_open_input(device, processing_samplerate, processing_blocksize)
+        except sd.PortAudioError as first_error:
+            reference = devices_module.DeviceInfo(
+                index=device,
+                name=device_info["name"],
+                max_input_channels=device_info["max_input_channels"],
+                max_output_channels=device_info["max_output_channels"],
+                default_samplerate=device_info["default_samplerate"],
+                host_api=sd.query_hostapis(device_info["hostapi"])["name"],
+            )
+            alternates = devices_module.find_alternate_input_devices(reference, exclude_index=device)
+            logger.warning(
+                "Failed to open input device %r (%s) — trying %d alternate(s) that look like "
+                "the same microphone under a different Windows audio API",
+                reference.name, first_error, len(alternates),
+            )
+            for alt in alternates:
+                try:
+                    stream, alt_samplerate = self._try_open_input(
+                        alt.index, processing_samplerate, processing_blocksize
+                    )
+                    logger.info(
+                        "Recovered: opened %r (%s) instead of the originally selected %r (%s)",
+                        alt.name, alt.host_api, reference.name, reference.host_api,
+                    )
+                    return stream, alt_samplerate
+                except sd.PortAudioError as alt_error:
+                    logger.warning("Alternate %r (%s) also failed: %s", alt.name, alt.host_api, alt_error)
+                    continue
+            raise PipelineError(
+                "device_not_found", f"Failed to open audio device: {first_error}"
+            ) from first_error
+
+    def _open_resampled_output(
+        self, device: int, processing_samplerate: int, processing_blocksize: int,
+        expected_name: str | None = None,
     ) -> tuple[sd.OutputStream, OutputResampleBuffer]:
         """Opens an OutputStream at the device's own actual sample rate
         (queried live, not assumed) and returns it paired with a resample
         buffer that converts from our internal processing rate to whatever
         that turns out to be — see OutputResampleBuffer for why this can't
         just be "open at the processing rate and trust the OS to convert."
-        """
+        `expected_name`, if given, first re-resolves a possibly-stale index
+        (see _resolve_device_index)."""
+        device = self._resolve_device_index(device, expected_name, want_input=False)
         try:
             device_info = sd.query_devices(device)
         except Exception as e:
@@ -296,7 +421,10 @@ class AudioPipeline:
 
     # -- device / stream lifecycle ---------------------------------------
 
-    def start(self, input_device: int, output_device: int, monitor_device: int | None = None) -> None:
+    def start(
+        self, input_device: int, output_device: int, monitor_device: int | None = None,
+        input_device_name: str | None = None, output_device_name: str | None = None,
+    ) -> None:
         if self._running.is_set():
             # Never open a second set of streams on top of a running one —
             # overlapping PortAudio/CoreAudio streams on the same device can
@@ -317,16 +445,12 @@ class AudioPipeline:
         elif self.mic_gate.sample_rate != samplerate:
             self.mic_gate = MicNoiseGate(sample_rate=samplerate, threshold_db=self.mic_gate.threshold_db)
 
-        try:
-            self._input_stream = sd.InputStream(
-                device=input_device, channels=1, samplerate=samplerate,
-                blocksize=blocksize, dtype="float32", callback=self._input_callback,
-            )
-        except sd.PortAudioError as e:
-            raise PipelineError("device_not_found", f"Failed to open audio device: {e}") from e
+        self._input_stream, input_device_samplerate = self._open_resampled_input(
+            input_device, samplerate, blocksize, expected_name=input_device_name
+        )
 
         self._output_stream, self._out_resampler = self._open_resampled_output(
-            output_device, samplerate, blocksize
+            output_device, samplerate, blocksize, expected_name=output_device_name
         )
 
         if monitor_device is not None:
@@ -345,10 +469,19 @@ class AudioPipeline:
         running_event.set()
         self._running = running_event
 
-        self._worker_thread = threading.Thread(target=self._worker_loop, args=(running_event,), daemon=True)
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, args=(running_event, samplerate, input_device_samplerate), daemon=True
+        )
         self._worker_thread.start()
         self._input_stream.start()
         self._output_stream.start()
+
+        # Best-effort: only meaningful for live mic capture (not
+        # start_from_file, which never touches a real microphone), and never
+        # allowed to fail this method — see system_default_mic's docstring
+        # for why apps like WhatsApp's voice-message recorder need this on
+        # top of picking CABLE Output explicitly as their call mic.
+        system_default_mic.switch_to("CABLE Output")
 
     def start_from_file(
         self, file_path: str, output_device: int, monitor_device: int | None = None
@@ -398,7 +531,12 @@ class AudioPipeline:
         running_event.set()
         self._running = running_event
 
-        self._worker_thread = threading.Thread(target=self._worker_loop, args=(running_event,), daemon=True)
+        # File-fed audio is already decoded at `samplerate` (see librosa.load
+        # above) -- pass it as both the "processing" and "device" rate so
+        # _worker_loop's resample step is a no-op here.
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, args=(running_event, samplerate, samplerate), daemon=True
+        )
         self._worker_thread.start()
         self._output_stream.start()
 
@@ -458,6 +596,12 @@ class AudioPipeline:
             self._monitor_resampler = None
 
     def stop(self) -> None:
+        # Only live mic sessions (start(), which opens _input_stream) switch
+        # the system default recording device in the first place —
+        # start_from_file() never touches a real mic, so nothing to restore
+        # there. Captured before the loop below clears _input_stream.
+        was_live_mic = self._input_stream is not None
+
         self._running.clear()
         if self._file_feeder_thread is not None:
             self._file_feeder_thread.join(timeout=2.0)
@@ -474,6 +618,9 @@ class AudioPipeline:
         self._out_resampler = None
         self.using_file_input = False
         self.disable_monitor()
+
+        if was_live_mic:
+            system_default_mic.restore()
 
     # -- callbacks / worker ------------------------------------------------
 
@@ -501,12 +648,30 @@ class AudioPipeline:
             except queue.Full:
                 pass
 
-    def _worker_loop(self, running_event: threading.Event) -> None:
+    def _worker_loop(
+        self, running_event: threading.Event, processing_samplerate: int, device_samplerate: int
+    ) -> None:
+        needs_resample = device_samplerate != processing_samplerate
         while running_event.is_set():
             try:
                 mono = self._in_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+
+            if needs_resample:
+                # Input arrived at the mic's native rate (see
+                # _open_resampled_input) -- bring it up to the processing
+                # rate everything downstream (gate/converter/effects)
+                # expects. librosa.resample can be off by a sample or two
+                # from a chunk's "ideal" length due to rounding, and
+                # RVC/DDSP's converters expect a consistent block length, so
+                # pad/trim to the exact size instead of letting it drift.
+                target_len = round(len(mono) * processing_samplerate / device_samplerate)
+                mono = librosa.resample(mono, orig_sr=device_samplerate, target_sr=processing_samplerate).astype(np.float32)
+                if len(mono) < target_len:
+                    mono = np.pad(mono, (0, target_len - len(mono)))
+                else:
+                    mono = mono[:target_len]
 
             t0 = time.perf_counter()
             try:
