@@ -29,6 +29,7 @@ from pathlib import Path
 import librosa
 import numpy as np
 import os
+import scipy.signal
 import soundfile as sf
 import yaml
 
@@ -50,6 +51,19 @@ DDSP_SAMPLE_RATE = 44100  # matches configs/reflow.yaml's data.sampling_rate
 VAL_HOLDOUT_FRACTION = 0.10
 VAL_HOLDOUT_MAX_SECONDS = 60.0
 VAL_HOLDOUT_MIN_SECONDS = 6.0
+
+# Preprocessing: this app's real-time pipeline already gets clean audio fed
+# straight to the model, but the SOURCE RECORDINGS used for training were
+# going in completely raw -- just resampled, nothing else. Inconsistent
+# loudness across a recording (or across multiple recordings, once combined)
+# feeds the model a noisy volume-conditioning signal, and long silences waste
+# training crops on non-speech and can confuse RMVPE's pitch estimate. Both
+# are standard, well-established preprocessing steps for voice cloning.
+HIGHPASS_CUTOFF_HZ = 80.0  # strips DC offset/rumble a noise-cancelling mic can still leak
+TARGET_RMS_DBFS = -20.0  # common speech-loudness target; matches typical TTS/voice-clone corpora
+TRIM_TOP_DB = 35.0  # librosa.effects.trim threshold -- trims leading/trailing silence only
+                     # (not internal pauses -- DDSP-SVC's random-crop sampling handles those
+                     # fine on its own, and trimming mid-utterance would risk clipping words)
 
 
 class TrainingError(Exception):
@@ -99,38 +113,77 @@ def _check_prereqs() -> None:
             raise TrainingError(f"Missing ddsp_training/pretrain/nsf_hifigan/{fname}")
 
 
-def _split_train_val(source_path: Path, work_dir: Path, sample_rate: int) -> tuple[Path, Path]:
-    """Loads source_path and takes the LAST min(10%, 60s) (but at least 6s —
-    below that, everything just goes to train and val gets whatever's left
-    over) as validation, everything before that as train. Resamples to
-    sample_rate, writes work_dir/train/audio/{stem}.wav and
-    work_dir/val/audio/{stem}.wav.
+def _preprocess_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
+    """High-pass filter (strip DC offset/rumble) -> trim leading/trailing
+    silence -> RMS-normalize to a consistent target loudness. Order matters:
+    trimming before normalizing means near-silent lead-in/lead-out doesn't
+    skew the RMS measurement, and filtering before trimming means the
+    trim's energy threshold isn't thrown off by low-frequency rumble."""
+    sos = scipy.signal.butter(2, HIGHPASS_CUTOFF_HZ, btype="highpass", fs=sample_rate, output="sos")
+    audio = scipy.signal.sosfiltfilt(sos, audio).astype(np.float32)
+
+    trimmed, _ = librosa.effects.trim(audio, top_db=TRIM_TOP_DB)
+    if len(trimmed) > 0:
+        audio = trimmed
+
+    rms = np.sqrt(np.mean(audio**2))
+    if rms > 1e-6:  # avoid dividing by ~0 on a silent/empty clip
+        target_rms = 10 ** (TARGET_RMS_DBFS / 20)
+        audio = audio * (target_rms / rms)
+        peak = np.abs(audio).max()
+        if peak > 0.99:  # normalizing a spiky recording can push transient peaks into clipping
+            audio = audio * (0.99 / peak)
+
+    return audio.astype(np.float32)
+
+
+def _prepare_training_data(source_paths: list[Path], work_dir: Path, sample_rate: int) -> None:
+    """Preprocesses and splits EACH source recording independently, writing
+    all of them into the same shared work_dir/train/audio/ and
+    work_dir/val/audio/ directories. DDSP-SVC's AudioDataset scans those
+    directories for every .wav file it finds — training on multiple
+    recordings needs no changes on the training-tool side, just multiple
+    files landing in the same place with unique names.
+
+    Each file gets its own held-out validation tail (rather than one holdout
+    from a concatenation) so validation always covers speech actually seen
+    in every recording, not just whichever file happens to be last.
 
     DDSP-SVC (unlike RVC) accepts whole long .wav files directly — no
     pre-slicing into short segments needed, its own AudioDataset samples
     random duration-second crops per training step."""
-    audio, _ = librosa.load(str(source_path), sr=sample_rate, mono=True)
-    total_seconds = len(audio) / sample_rate
-
-    val_seconds = min(total_seconds * VAL_HOLDOUT_FRACTION, VAL_HOLDOUT_MAX_SECONDS)
-    if val_seconds < VAL_HOLDOUT_MIN_SECONDS:
-        val_seconds = min(VAL_HOLDOUT_MIN_SECONDS, total_seconds * 0.5)
-    val_samples = max(1, int(val_seconds * sample_rate))
-
-    train_audio = audio[:-val_samples] if val_samples < len(audio) else audio[:1]
-    val_audio = audio[-val_samples:]
-
     train_dir = work_dir / "train" / "audio"
     val_dir = work_dir / "val" / "audio"
     train_dir.mkdir(parents=True, exist_ok=True)
     val_dir.mkdir(parents=True, exist_ok=True)
 
-    stem = source_path.stem
-    train_path = train_dir / f"{stem}.wav"
-    val_path = val_dir / f"{stem}.wav"
-    sf.write(train_path, train_audio, sample_rate)
-    sf.write(val_path, val_audio, sample_rate)
-    return train_path, val_path
+    seen_stems: set[str] = set()
+    for source_path in source_paths:
+        audio, _ = librosa.load(str(source_path), sr=sample_rate, mono=True)
+        audio = _preprocess_audio(audio, sample_rate)
+        total_seconds = len(audio) / sample_rate
+
+        val_seconds = min(total_seconds * VAL_HOLDOUT_FRACTION, VAL_HOLDOUT_MAX_SECONDS)
+        if val_seconds < VAL_HOLDOUT_MIN_SECONDS:
+            val_seconds = min(VAL_HOLDOUT_MIN_SECONDS, total_seconds * 0.5)
+        val_samples = max(1, int(val_seconds * sample_rate))
+
+        train_audio = audio[:-val_samples] if val_samples < len(audio) else audio[:1]
+        val_audio = audio[-val_samples:]
+
+        # Disambiguate same-named files from different folders (e.g. two
+        # phones both producing "recording.m4a") so neither silently
+        # overwrites the other.
+        stem = source_path.stem
+        unique_stem = stem
+        suffix = 2
+        while unique_stem in seen_stems:
+            unique_stem = f"{stem}_{suffix}"
+            suffix += 1
+        seen_stems.add(unique_stem)
+
+        sf.write(train_dir / f"{unique_stem}.wav", train_audio, sample_rate)
+        sf.write(val_dir / f"{unique_stem}.wav", val_audio, sample_rate)
 
 
 class TrainingManager:
@@ -142,17 +195,19 @@ class TrainingManager:
 
     def start(
         self,
-        source_file_path: str,
+        source_file_paths: list[str],
         voice_name: str,
         epochs: int = 20,
         on_progress=None,
     ) -> None:
         if self.is_training:
             raise TrainingError("A training run is already in progress.")
+        if not source_file_paths:
+            raise TrainingError("Select at least one recording to train on.")
         self.is_training = True
         self._cancelled = False
         self._thread = threading.Thread(
-            target=self._run, args=(source_file_path, voice_name, epochs, on_progress), daemon=True
+            target=self._run, args=(source_file_paths, voice_name, epochs, on_progress), daemon=True
         )
         self._thread.start()
 
@@ -237,21 +292,27 @@ class TrainingManager:
             yaml.safe_dump(config, f)
         return config_path
 
-    def _run(self, source_file_path: str, voice_name: str, epochs: int, on_progress) -> None:
+    def _run(self, source_file_paths: list[str], voice_name: str, epochs: int, on_progress) -> None:
         try:
             _check_prereqs()
             exp_name = _sanitize_name(voice_name)
-            source_path = Path(source_file_path)
-            if not source_path.is_file():
-                raise TrainingError(f"Source file not found: {source_file_path}")
+            source_paths = [Path(p) for p in source_file_paths]
+            for p in source_paths:
+                if not p.is_file():
+                    raise TrainingError(f"Source file not found: {p}")
 
             py = str(DDSP_VENV_PYTHON)
 
-            self._emit(on_progress, "preprocess", "Splitting into train/validation clips...", 0.0)
+            n = len(source_paths)
+            self._emit(
+                on_progress, "preprocess",
+                f"Preprocessing and splitting {n} recording{'s' if n != 1 else ''} into train/validation clips...",
+                0.0,
+            )
             data_dir = DDSP_TOOL_DIR / "data" / "_generated" / exp_name
             if data_dir.exists():
                 shutil.rmtree(data_dir)
-            _split_train_val(source_path, data_dir, DDSP_SAMPLE_RATE)
+            _prepare_training_data(source_paths, data_dir, DDSP_SAMPLE_RATE)
 
             exp_dir = DDSP_TOOL_DIR / "exp" / exp_name
             if exp_dir.exists():

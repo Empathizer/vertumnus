@@ -67,7 +67,7 @@ export default function App() {
   const [selectedTestFile, setSelectedTestFile] = useState<string>("");
   const [usingFileInput, setUsingFileInput] = useState(false);
 
-  const [trainSourceFile, setTrainSourceFile] = useState<string>("");
+  const [trainSourceFiles, setTrainSourceFiles] = useState<string[]>([]);
   const [trainVoiceName, setTrainVoiceName] = useState<string>("");
   const [trainEpochs, setTrainEpochs] = useState<number>(20);
   const [isTraining, setIsTraining] = useState(false);
@@ -201,28 +201,41 @@ export default function App() {
   }
 
   async function handleBrowseTrainingFile() {
+    // multiple: true — more total training minutes and more speech variety
+    // (different sentences/tones across several recordings) generally
+    // improves voice fidelity more than any single code fix. Browsing again
+    // ADDS to the current selection rather than replacing it, so building up
+    // a set of recordings across several picks works naturally.
     const picked = await openFileDialog({
-      multiple: false,
+      multiple: true,
       filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "aiff"] }],
     });
-    if (typeof picked === "string") {
-      setTrainSourceFile(picked);
-      if (trainVoiceName === "") {
-        const base = basename(picked);
+    if (picked === null) return;
+    const newPaths = Array.isArray(picked) ? picked : [picked];
+    setTrainSourceFiles((prev) => {
+      const wasEmpty = prev.length === 0;
+      const combined = [...prev, ...newPaths.filter((p) => !prev.includes(p))];
+      if (wasEmpty && trainVoiceName === "" && combined.length > 0) {
+        const base = basename(combined[0]);
         setTrainVoiceName(base.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_"));
       }
-    }
+      return combined;
+    });
+  }
+
+  function handleRemoveTrainingFile(path: string) {
+    setTrainSourceFiles((prev) => prev.filter((p) => p !== path));
   }
 
   function handleStartTraining() {
-    if (trainSourceFile === "" || trainVoiceName.trim() === "" || isTraining) return;
+    if (trainSourceFiles.length === 0 || trainVoiceName.trim() === "" || isTraining) return;
     setIsTraining(true);
     setTrainStage(null);
     setTrainMessage("Starting...");
     setTrainFraction(0);
     client.send({
       type: "start_training",
-      source_file_path: trainSourceFile,
+      source_file_paths: trainSourceFiles,
       voice_name: trainVoiceName.trim(),
       epochs: trainEpochs,
     });
@@ -436,12 +449,28 @@ export default function App() {
         <h2>Train a new voice</h2>
         <div className="row">
           <button onClick={handleBrowseTrainingFile} disabled={isTraining}>
-            Browse...
+            {trainSourceFiles.length === 0 ? "Browse..." : "Add more..."}
           </button>
-          <span className="hint">
-            {trainSourceFile ? basename(trainSourceFile) : "No source recording selected"}
-          </span>
+          {trainSourceFiles.length === 0 && (
+            <span className="hint">No source recordings selected</span>
+          )}
         </div>
+        {trainSourceFiles.length > 0 && (
+          <ul className="training-file-list">
+            {trainSourceFiles.map((path) => (
+              <li key={path}>
+                <span>{basename(path)}</span>
+                <button
+                  className="danger small"
+                  onClick={() => handleRemoveTrainingFile(path)}
+                  disabled={isTraining}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <div className="row">
           <label>
             Voice name
@@ -468,7 +497,7 @@ export default function App() {
         <div className="row">
           <button
             onClick={handleStartTraining}
-            disabled={isTraining || trainSourceFile === "" || trainVoiceName.trim() === ""}
+            disabled={isTraining || trainSourceFiles.length === 0 || trainVoiceName.trim() === ""}
           >
             {isTraining ? "Training..." : "Start Training"}
           </button>

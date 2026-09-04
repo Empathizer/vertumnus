@@ -156,8 +156,14 @@ async def handle_message(ws, raw: str) -> None:
 
         elif msg_type == "start_training":
             try:
+                # Accepts multiple recordings (source_file_paths); still takes
+                # the older single-file key as a fallback so any in-flight
+                # frontend build from before multi-file support keeps working.
+                source_file_paths = msg.get("source_file_paths")
+                if source_file_paths is None:
+                    source_file_paths = [msg["source_file_path"]]
                 training_manager.start(
-                    source_file_path=msg["source_file_path"],
+                    source_file_paths=source_file_paths,
                     voice_name=msg["voice_name"],
                     epochs=msg.get("epochs", 20),
                     on_progress=_on_training_progress,
