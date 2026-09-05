@@ -223,7 +223,7 @@ export default function App() {
   async function handleBrowseFile() {
     const picked = await openFileDialog({
       multiple: false,
-      filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "aiff"] }],
+      filters: [{ name: "Audio", extensions: ["wav", "mp3", "mp4", "m4a", "flac", "ogg", "aiff"] }],
     });
     if (typeof picked === "string") {
       setSelectedTestFile(picked);
@@ -248,7 +248,7 @@ export default function App() {
     // a set of recordings across several picks works naturally.
     const picked = await openFileDialog({
       multiple: true,
-      filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "aiff"] }],
+      filters: [{ name: "Audio", extensions: ["wav", "mp3", "mp4", "m4a", "flac", "ogg", "aiff"] }],
     });
     if (picked === null) return;
     const newPaths = Array.isArray(picked) ? picked : [picked];
