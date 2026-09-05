@@ -427,7 +427,14 @@ class TrainingManager:
             **_popen_extra_kwargs(),
         )
         self._current_proc = proc
-        step_re = re.compile(r"step:\s*(\d+)")
+        # Anchored to also require "epoch:" on the same line -- a bare
+        # "step:\s*(\d+)" also matches the rectified-flow sampler's own
+        # internal step counter during the post-epoch validation audio
+        # generation (e.g. "step: 100" out of a 100-step sampling loop),
+        # which isn't training progress at all. Confirmed empirically: without
+        # this, max_step_seen latched onto that unrelated 100 and every
+        # subsequent progress update falsely reported "Training (100/N)".
+        step_re = re.compile(r"epoch:\s*\d+.*step:\s*(\d+)")
         last_lines: list[str] = []
         # DDSP-SVC's dataset can yield more than one batch per "epoch" for a
         # real (non-trivial-length) training clip, so the step counter isn't

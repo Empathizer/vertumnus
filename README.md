@@ -351,6 +351,24 @@ No other local source changes were found (`git status`/`git diff` inside
 placeholder — both expected once the checkpoint above is in place, not
 patches).
 
+**Additional patches needed on a CPU-only machine (macOS, or any Windows/Linux
+box without CUDA)** — confirmed by setting this up fresh on a Mac:
+
+- `setuptools<81` in `ddsp_training/venv` — same `pkg_resources` removal issue
+  as `rvc_training/`'s (`pip install "setuptools<81"`).
+- `encoder/rmvpe/inference.py`'s `torch.load(model_path)` and
+  `ddsp/vocoder.py`'s three `torch.load(path)` calls (ContentVec/HuBERT
+  loaders) all need `map_location=torch.device("cpu")` added. The pretrained
+  checkpoints were saved on a CUDA device; loading them on a CPU-only machine
+  without `map_location` raises `RuntimeError: Attempting to deserialize
+  object on a CUDA device but torch.cuda.is_available() is False`. Safe on
+  every platform (including Windows) since all four call sites immediately
+  `.to(device)` the model afterward anyway — this was never exercised on
+  Windows only because a real CUDA device was always present there.
+- Install `torch`/`torchaudio` **without** the `cu130`/`cu128` index on a
+  CPU-only machine (plain `pip install torch torchaudio`) — same as the main
+  backend's `setup.sh`.
+
 Do not use models trained to clone a specific named real person without
 their consent/license — that's out of scope for this app.
 
