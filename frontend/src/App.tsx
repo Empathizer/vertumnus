@@ -548,9 +548,10 @@ export default function App() {
           )}
         </div>
         <p className="hint">
-          Pick a recording of the voice you want to clone (needs your rights to that voice — your own recording, or
-          one you're licensed to use). Trains a DDSP-SVC rectified-flow voice model on GPU. The trained model
-          appears automatically in the Voice model dropdown above when done, tagged [DDSP].
+          Pick one or more recordings of the voice you want to clone (needs your rights to that voice — your own
+          recording, or one you're licensed to use — combining several gives the model more to learn from). Trains an
+          RVC voice model (GPU if available, CPU otherwise — CPU is much slower). The trained model appears
+          automatically in the Voice model dropdown above when done.
         </p>
         {(isTraining || trainStage) && (
           <div className="training-progress">
