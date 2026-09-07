@@ -1,23 +1,29 @@
 """
-In-app voice model training: drives the separate ddsp_training/ tool (its own
+In-app voice model training: drives the separate rvc_training/ tool (its own
 venv, own dependency set — deliberately isolated from the real-time
-inference backend's venv, mirroring how rvc_training/ was isolated) through
-DDSP-SVC's rectified-flow pipeline: split train/val -> preprocess (pitch,
-units, volume extraction) -> train -> copy the result into backend/models/
-so it shows up in the app's voice list.
-
-New training always goes through DDSP-SVC (not RVC) — RVC training crashes
-reliably on this machine's Blackwell GPU during the discriminator's backward
-pass (a genuine, unfixed PyTorch/CUDA kernel bug, confirmed across stable and
-nightly builds); DDSP-SVC's rectified-flow objective has no discriminator
-and doesn't touch that broken kernel. RVC's real-time inference path
-(backend/rvc/, backend/ddsp_engine/) is unaffected and stays available for
-existing/other RVC models.
+inference backend's venv) through the same steps we validated manually:
+preprocess -> F0 extraction -> feature extraction -> train -> build index ->
+copy the result into backend/models/ so it shows up in the app's voice list.
 
 Runs in a background thread; reports progress via a callback so the
-websocket server can broadcast it live.
+websocket server can broadcast it live. Training is CPU/GPU-heavy and can
+take anywhere from minutes (small dataset, few epochs, GPU) to hours (CPU) —
+this module only orchestrates it, it doesn't make it fast.
+
+RVC over DDSP-SVC: RVC's retrieval-augmented GAN approach produces
+noticeably more natural results than DDSP-SVC's lightweight reflow
+architecture (confirmed by direct listening comparison — DDSP's output was
+either noisy or robotic depending on inference-time tuning, with no sweet
+spot found). RVC training does crash on this project's original target
+GPU (RTX 5060 Ti, Blackwell) during the discriminator's backward pass — see
+rvc_training_gpu_issue_summary.md and rvc_gpu_fix_resume.md for that
+investigation and the plan to fix it — but works correctly on CPU (slow,
+~6 min/epoch, but correct), and works correctly on Apple Silicon here.
 """
+import json
+import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -26,45 +32,36 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+import faiss
 import librosa
 import numpy as np
-import os
 import scipy.signal
 import soundfile as sf
-import torch
-import yaml
 
 BACKEND_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BACKEND_DIR.parent
-DDSP_TOOL_DIR = PROJECT_ROOT / "ddsp_training"
+TRAINING_TOOL_DIR = PROJECT_ROOT / "rvc_training"
 # venv layout differs by platform: Windows uses Scripts\python.exe, POSIX
 # uses bin/python3.10 (or bin/python — 3.10 explicitly since that's the
 # only version this whole project supports).
 if platform.system() == "Windows":
-    DDSP_VENV_PYTHON = DDSP_TOOL_DIR / "venv" / "Scripts" / "python.exe"
+    TRAINING_VENV_PYTHON = TRAINING_TOOL_DIR / "venv" / "Scripts" / "python.exe"
 else:
-    DDSP_VENV_PYTHON = DDSP_TOOL_DIR / "venv" / "bin" / "python3.10"
+    TRAINING_VENV_PYTHON = TRAINING_TOOL_DIR / "venv" / "bin" / "python3.10"
 MODELS_DIR = BACKEND_DIR / "models"
 
-DDSP_BASE_CONFIG = DDSP_TOOL_DIR / "configs" / "reflow.yaml"
-DDSP_SAMPLE_RATE = 44100  # matches configs/reflow.yaml's data.sampling_rate
+SAMPLE_RATE = 40000  # matches the pretrained_v2 base checkpoints we downloaded
+VERSION = "v2"
 
-VAL_HOLDOUT_FRACTION = 0.10
-VAL_HOLDOUT_MAX_SECONDS = 60.0
-VAL_HOLDOUT_MIN_SECONDS = 6.0
-
-# Preprocessing: this app's real-time pipeline already gets clean audio fed
-# straight to the model, but the SOURCE RECORDINGS used for training were
-# going in completely raw -- just resampled, nothing else. Inconsistent
-# loudness across a recording (or across multiple recordings, once combined)
-# feeds the model a noisy volume-conditioning signal, and long silences waste
-# training crops on non-speech and can confuse RMVPE's pitch estimate. Both
-# are standard, well-established preprocessing steps for voice cloning.
-HIGHPASS_CUTOFF_HZ = 80.0  # strips DC offset/rumble a noise-cancelling mic can still leak
-TARGET_RMS_DBFS = -20.0  # common speech-loudness target; matches typical TTS/voice-clone corpora
-TRIM_TOP_DB = 35.0  # librosa.effects.trim threshold -- trims leading/trailing silence only
-                     # (not internal pauses -- DDSP-SVC's random-crop sampling handles those
-                     # fine on its own, and trimming mid-utterance would risk clipping words)
+# Preprocessing: source recordings go in raw otherwise -- just copied as-is
+# into RVC's own preprocess.py. Inconsistent loudness across a recording (or
+# across multiple recordings, once combined) feeds the model a noisy
+# volume-conditioning signal, and long silences waste training capacity on
+# non-speech. Both are standard, well-established preprocessing steps for
+# voice cloning (same rationale/values as the DDSP-SVC path used previously).
+HIGHPASS_CUTOFF_HZ = 80.0
+TARGET_RMS_DBFS = -20.0
+TRIM_TOP_DB = 35.0
 
 
 class TrainingError(Exception):
@@ -87,7 +84,7 @@ def _popen_extra_kwargs() -> dict:
 
 @dataclass
 class TrainingProgress:
-    stage: str  # "preprocess" | "train" | "done" | "error"
+    stage: str  # "preprocess" | "f0" | "features" | "train" | "index" | "done" | "error"
     message: str
     fraction: float  # 0..1, best-effort within the current stage
 
@@ -100,18 +97,16 @@ def _sanitize_name(name: str) -> str:
 
 
 def _check_prereqs() -> None:
-    if not DDSP_VENV_PYTHON.is_file():
+    if not TRAINING_VENV_PYTHON.is_file():
         raise TrainingError(
-            f"Training tool venv not found at {DDSP_VENV_PYTHON}. "
-            f"Set up ddsp_training/venv first (see README)."
+            f"Training tool venv not found at {TRAINING_VENV_PYTHON}. "
+            f"Run rvc_training/venv setup first (see README)."
         )
-    if not (DDSP_TOOL_DIR / "pretrain" / "contentvec" / "pytorch_model.bin").is_file():
-        raise TrainingError("Missing ddsp_training/pretrain/contentvec/pytorch_model.bin")
-    if not (DDSP_TOOL_DIR / "pretrain" / "rmvpe" / "model.pt").is_file():
-        raise TrainingError("Missing ddsp_training/pretrain/rmvpe/model.pt")
-    for fname in ("model", "config.json"):
-        if not (DDSP_TOOL_DIR / "pretrain" / "nsf_hifigan" / fname).is_file():
-            raise TrainingError(f"Missing ddsp_training/pretrain/nsf_hifigan/{fname}")
+    for fname in ("f0G40k.pth", "f0D40k.pth"):
+        if not (TRAINING_TOOL_DIR / "assets" / "pretrained_v2" / fname).is_file():
+            raise TrainingError(f"Missing pretrained base checkpoint: {fname} in rvc_training/assets/pretrained_v2/")
+    if not (TRAINING_TOOL_DIR / "assets" / "hubert" / "hubert_base.pt").is_file():
+        raise TrainingError("Missing rvc_training/assets/hubert/hubert_base.pt")
 
 
 def _preprocess_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -138,43 +133,20 @@ def _preprocess_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     return audio.astype(np.float32)
 
 
-def _prepare_training_data(source_paths: list[Path], work_dir: Path, sample_rate: int) -> None:
-    """Preprocesses and splits EACH source recording independently, writing
-    all of them into the same shared work_dir/train/audio/ and
-    work_dir/val/audio/ directories. DDSP-SVC's AudioDataset scans those
-    directories for every .wav file it finds — training on multiple
-    recordings needs no changes on the training-tool side, just multiple
-    files landing in the same place with unique names.
-
-    Each file gets its own held-out validation tail (rather than one holdout
-    from a concatenation) so validation always covers speech actually seen
-    in every recording, not just whichever file happens to be last.
-
-    DDSP-SVC (unlike RVC) accepts whole long .wav files directly — no
-    pre-slicing into short segments needed, its own AudioDataset samples
-    random duration-second crops per training step."""
-    train_dir = work_dir / "train" / "audio"
-    val_dir = work_dir / "val" / "audio"
-    train_dir.mkdir(parents=True, exist_ok=True)
-    val_dir.mkdir(parents=True, exist_ok=True)
-
+def _prepare_input_dir(source_paths: list[Path], input_dir: Path) -> None:
+    """Preprocesses each source recording independently and writes all of
+    them into input_dir as WAV files with unique names. RVC's own
+    preprocess.py already scans a whole directory of audio files -- training
+    on multiple recordings needs no changes on the training-tool side, just
+    multiple files landing in the same input directory. Always re-encoded to
+    WAV (regardless of source format/extension) so a compressed source
+    (mp3/m4a/mp4) doesn't round-trip through preprocess.py's own decoder
+    with our normalization/trimming undone."""
     seen_stems: set[str] = set()
     for source_path in source_paths:
-        audio, _ = librosa.load(str(source_path), sr=sample_rate, mono=True)
-        audio = _preprocess_audio(audio, sample_rate)
-        total_seconds = len(audio) / sample_rate
+        audio, _ = librosa.load(str(source_path), sr=SAMPLE_RATE, mono=True)
+        audio = _preprocess_audio(audio, SAMPLE_RATE)
 
-        val_seconds = min(total_seconds * VAL_HOLDOUT_FRACTION, VAL_HOLDOUT_MAX_SECONDS)
-        if val_seconds < VAL_HOLDOUT_MIN_SECONDS:
-            val_seconds = min(VAL_HOLDOUT_MIN_SECONDS, total_seconds * 0.5)
-        val_samples = max(1, int(val_seconds * sample_rate))
-
-        train_audio = audio[:-val_samples] if val_samples < len(audio) else audio[:1]
-        val_audio = audio[-val_samples:]
-
-        # Disambiguate same-named files from different folders (e.g. two
-        # phones both producing "recording.m4a") so neither silently
-        # overwrites the other.
         stem = source_path.stem
         unique_stem = stem
         suffix = 2
@@ -183,8 +155,72 @@ def _prepare_training_data(source_paths: list[Path], work_dir: Path, sample_rate
             suffix += 1
         seen_stems.add(unique_stem)
 
-        sf.write(train_dir / f"{unique_stem}.wav", train_audio, sample_rate)
-        sf.write(val_dir / f"{unique_stem}.wav", val_audio, sample_rate)
+        sf.write(input_dir / f"{unique_stem}.wav", audio, SAMPLE_RATE)
+
+
+def _build_filelist_and_config(exp_dir: Path, exp_name: str) -> None:
+    gt_wavs_dir = exp_dir / "0_gt_wavs"
+    feature_dir = exp_dir / "3_feature768"
+    f0_dir = exp_dir / "2a_f0"
+    f0nsf_dir = exp_dir / "2b-f0nsf"
+
+    names = (
+        {p.stem for p in gt_wavs_dir.glob("*")}
+        & {p.stem for p in feature_dir.glob("*")}
+        & {p.stem.replace(".wav", "") for p in f0_dir.glob("*")}
+        & {p.stem.replace(".wav", "") for p in f0nsf_dir.glob("*")}
+    )
+    if not names:
+        raise TrainingError(
+            "No matching preprocessed segments across gt_wavs/features/f0 — "
+            "the source recording may be too short or silent."
+        )
+
+    # Use Path joining throughout, not manual "/" string concatenation —
+    # mixing a Path's native separator (backslash on Windows) with a
+    # hardcoded "/" produces mixed-separator paths like
+    # "C:\...\0_gt_wavs/name.wav", which is fragile across the various
+    # libraries (numpy, soundfile, this training tool's own loader) that
+    # read these filelist lines back.
+    lines = []
+    for name in names:
+        lines.append(
+            f"{gt_wavs_dir / (name + '.wav')}|{feature_dir / (name + '.npy')}|"
+            f"{f0_dir / (name + '.wav.npy')}|{f0nsf_dir / (name + '.wav.npy')}|0"
+        )
+    mute_dir = TRAINING_TOOL_DIR / "logs" / "mute"
+    for _ in range(2):
+        lines.append(
+            f"{mute_dir / '0_gt_wavs' / 'mute40k.wav'}|{mute_dir / '3_feature768' / 'mute.npy'}|"
+            f"{mute_dir / '2a_f0' / 'mute.wav.npy'}|{mute_dir / '2b-f0nsf' / 'mute.wav.npy'}|0"
+        )
+    random.shuffle(lines)
+    (exp_dir / "filelist.txt").write_text("\n".join(lines))
+
+    config_src = TRAINING_TOOL_DIR / "configs" / "v1" / "40k.json"  # matches infer-web.py's own logic for 40k
+    config = json.loads(config_src.read_text())
+    (exp_dir / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=4, sort_keys=True))
+
+
+def _build_index(exp_dir: Path, exp_name: str) -> Path:
+    feature_dir = exp_dir / "3_feature768"
+    npys = [np.load(p) for p in sorted(feature_dir.glob("*.npy"))]
+    big_npy = np.concatenate(npys, axis=0)
+    idx = np.arange(big_npy.shape[0])
+    np.random.shuffle(idx)
+    big_npy = big_npy[idx]
+
+    n_ivf = max(1, min(int(16 * np.sqrt(big_npy.shape[0])), big_npy.shape[0] // 39))
+    index = faiss.index_factory(768, f"IVF{n_ivf},Flat")
+    index_ivf = faiss.extract_index_ivf(index)
+    index_ivf.nprobe = 1
+    index.train(big_npy)
+    for i in range(0, big_npy.shape[0], 8192):
+        index.add(big_npy[i : i + 8192])
+
+    out_path = exp_dir / f"added_IVF{n_ivf}_Flat_nprobe_1_{exp_name}_{VERSION}.index"
+    faiss.write_index(index, str(out_path))
+    return out_path
 
 
 class TrainingManager:
@@ -213,11 +249,11 @@ class TrainingManager:
         self._thread.start()
 
     def cancel(self) -> None:
-        """Kills the currently-running step's whole process tree (train_reflow.py
-        spawns its own dataloader worker processes — killing just the top
-        process would orphan those). os.killpg/getpgid are POSIX-only (don't
-        exist on Windows at all — calling them there raises AttributeError),
-        so this branches per platform."""
+        """Kills the currently-running step's whole process tree (train.py
+        spawns its own child worker processes via multiprocessing — killing
+        just the top process would orphan those). os.killpg/getpgid are
+        POSIX-only (don't exist on Windows at all — calling them there
+        raises AttributeError), so this branches per platform."""
         self._cancelled = True
         if self._current_proc is None or self._current_proc.poll() is not None:
             return
@@ -263,60 +299,6 @@ class TrainingManager:
             tail = "".join(output_lines[-40:])
             raise TrainingError(f"Command failed: {' '.join(cmd)}\n{tail}")
 
-    def _write_generated_config(self, exp_name: str, epochs: int) -> Path:
-        """Clones configs/reflow.yaml with data.train_path/valid_path/env.expdir
-        rewritten to a fresh per-run location, and train.epochs/interval_val/
-        interval_force_save rewritten for this run's target length — same
-        role as RVC's old _build_filelist_and_config(), just YAML-key
-        rewriting instead of filelist/index math. A per-run copy avoids
-        racing/polluting the vendored default config across runs."""
-        with open(DDSP_BASE_CONFIG, "r") as f:
-            config = yaml.safe_load(f)
-
-        data_dir = DDSP_TOOL_DIR / "data" / "_generated" / exp_name
-        exp_dir = DDSP_TOOL_DIR / "exp" / exp_name
-
-        config["data"]["train_path"] = str(data_dir / "train")
-        config["data"]["valid_path"] = str(data_dir / "val")
-        config["env"]["expdir"] = str(exp_dir)
-        # configs/reflow.yaml hardcodes device: cuda (the tool assumes GPU
-        # training). Unlike preprocess.py (which takes its own -d/--device
-        # CLI flag and ignores this key), train_reflow.py reads args.device
-        # straight from this config with no override anywhere -- so on a
-        # CPU-only machine it was calling torch.cuda.set_device() and
-        # crashing with "module 'torch._C' has no attribute
-        # '_cuda_setDevice'" (confirmed empirically), never even reaching
-        # the actual training loop. Match whatever device this backend
-        # itself is running inference on.
-        config["device"] = "cuda" if torch.cuda.is_available() else "cpu"
-        if not torch.cuda.is_available():
-            # configs/reflow.yaml also hardcodes train.amp_dtype: fp16 (a
-            # GPU-only mixed-precision choice). On CPU that made
-            # solver.py's autocast(device_type='cpu', dtype=torch.float16)
-            # path run real ops in float16, and PyTorch's CPU backend
-            # doesn't implement several of them at all for half precision --
-            # confirmed empirically with "NotImplementedError: exp_vml_cpu
-            # not implemented for 'ComplexHalf'" the moment the harmonic
-            # synthesis step ran. fp32 skips autocast entirely (see the
-            # `if dtype == torch.float32` branch in solver.py's train loop),
-            # which is the only value guaranteed not to hit a CPU kernel gap
-            # like this one -- slower than fp16 would be on a GPU, but nothing
-            # on this machine benefits from fp16 anyway (no Tensor Cores).
-            config["train"]["amp_dtype"] = "fp32"
-        # Matches RVC's prior behavior (save_every_epoch == total_epoch: a
-        # single checkpoint at the very end), kept simple and predictable.
-        target = max(1, epochs)
-        config["train"]["epochs"] = target
-        config["train"]["interval_val"] = target
-        config["train"]["interval_force_save"] = target
-
-        generated_dir = DDSP_TOOL_DIR / "configs" / "_generated"
-        generated_dir.mkdir(parents=True, exist_ok=True)
-        config_path = generated_dir / f"{exp_name}.yaml"
-        with open(config_path, "w") as f:
-            yaml.safe_dump(config, f)
-        return config_path
-
     def _run(self, source_file_paths: list[str], voice_name: str, epochs: int, on_progress) -> None:
         try:
             _check_prereqs()
@@ -326,69 +308,60 @@ class TrainingManager:
                 if not p.is_file():
                     raise TrainingError(f"Source file not found: {p}")
 
-            py = str(DDSP_VENV_PYTHON)
+            input_dir = TRAINING_TOOL_DIR / "training_input" / exp_name
+            input_dir.mkdir(parents=True, exist_ok=True)
+            for old in input_dir.glob("*"):
+                old.unlink()
 
             n = len(source_paths)
             self._emit(
                 on_progress, "preprocess",
-                f"Preprocessing and splitting {n} recording{'s' if n != 1 else ''} into train/validation clips...",
-                0.0,
+                f"Preprocessing {n} recording{'s' if n != 1 else ''}...", 0.0,
             )
-            data_dir = DDSP_TOOL_DIR / "data" / "_generated" / exp_name
-            if data_dir.exists():
-                shutil.rmtree(data_dir)
-            _prepare_training_data(source_paths, data_dir, DDSP_SAMPLE_RATE)
+            _prepare_input_dir(source_paths, input_dir)
 
-            exp_dir = DDSP_TOOL_DIR / "exp" / exp_name
+            exp_dir = TRAINING_TOOL_DIR / "logs" / exp_name
             if exp_dir.exists():
                 shutil.rmtree(exp_dir)
-            config_path = self._write_generated_config(exp_name, epochs)
+            exp_dir.mkdir(parents=True)
 
-            self._emit(on_progress, "preprocess", "Extracting pitch/units/volume features...", 0.05)
-            # -j 1: ddsp_training's preprocess.py defaults to a
-            # ProcessPoolExecutor with 2 worker processes. On Windows that
-            # pool uses the 'spawn' start method, which pickles this whole
-            # process's config/device args to hand to each worker — and that
-            # pickling step reliably crashes here with a cryptic
-            # "TypeError: 'NoneType' object is not callable" inside
-            # multiprocessing's reduction.dump, confirmed empirically on this
-            # machine. Forcing single-process preprocessing sidesteps
-            # spawn/pickling entirely; slower for a large dataset, but for
-            # the short recordings this app trains from the difference is
-            # seconds, not worth the reliability cost of debugging Windows
-            # ProcessPoolExecutor internals.
+            py = str(TRAINING_VENV_PYTHON)
+
+            self._emit(on_progress, "preprocess", "Slicing and normalizing audio...", 0.05)
             self._run_step(
-                [py, "preprocess.py", "-c", str(config_path), "-j", "1"],
-                cwd=DDSP_TOOL_DIR,
+                [py, "infer/modules/train/preprocess.py", str(input_dir), str(SAMPLE_RATE), "4",
+                 str(exp_dir), "False", "3.7"],
+                cwd=TRAINING_TOOL_DIR,
             )
 
-            self._emit(on_progress, "train", f"Training (0/{epochs})...", 0.1)
-            training_output = self._run_training(config_path, epochs, on_progress)
-
-            # DDSP-SVC's train_reflow.py, same as RVC's train.py before it,
-            # never checks its own exit code against what actually happened
-            # inside — treat "no checkpoint produced" as the real failure
-            # signal, and surface whatever the process printed (e.g. a
-            # native crash traceback) instead of a bare file-missing message.
-            checkpoints = sorted(
-                exp_dir.glob("model_*.pt"),
-                key=lambda p: int(p.stem.split("_")[1]) if p.stem.split("_")[1].isdigit() else -1,
+            self._emit(on_progress, "f0", "Extracting pitch (F0)...", 0.1)
+            self._run_step(
+                [py, "infer/modules/train/extract/extract_f0_print.py", str(exp_dir), "4", "harvest"],
+                cwd=TRAINING_TOOL_DIR,
             )
-            if not checkpoints:
-                raise TrainingError(
-                    "Training did not produce a checkpoint — it crashed or was "
-                    f"killed before finishing (no model_*.pt in {exp_dir}). "
-                    f"Last training output:\n{training_output}"
-                )
-            latest = checkpoints[-1]
 
-            self._emit(on_progress, "train", "Copying trained model...", 0.95)
-            dest_dir = MODELS_DIR / exp_name
-            if dest_dir.exists():
-                shutil.rmtree(dest_dir)
-            dest_dir.mkdir(parents=True)
-            shutil.copy(latest, dest_dir / "model.pt")
-            shutil.copy(exp_dir / "config.yaml", dest_dir / "config.yaml")
+            self._emit(on_progress, "features", "Extracting HuBERT content features...", 0.15)
+            self._run_step(
+                [py, "infer/modules/train/extract_feature_print.py", "cpu", "1", "0", "0", str(exp_dir), VERSION],
+                cwd=TRAINING_TOOL_DIR,
+            )
+
+            self._emit(on_progress, "train", "Preparing training config...", 0.2)
+            _build_filelist_and_config(exp_dir, exp_name)
+
+            self._emit(on_progress, "train", f"Training (0/{epochs} epochs)...", 0.2)
+            self._run_training(exp_dir, exp_name, epochs, on_progress)
+
+            self._emit(on_progress, "index", "Building retrieval index...", 0.95)
+            index_path = _build_index(exp_dir, exp_name)
+
+            weights_src = TRAINING_TOOL_DIR / "assets" / "weights" / f"{exp_name}.pth"
+            if not weights_src.is_file():
+                raise TrainingError(f"Training finished but no extracted checkpoint found at {weights_src}")
+
+            MODELS_DIR.mkdir(exist_ok=True)
+            shutil.copy(weights_src, MODELS_DIR / f"{exp_name}.pth")
+            shutil.copy(index_path, MODELS_DIR / f"{exp_name}.index")
 
             self._emit(on_progress, "done", f"Done — {exp_name} is ready to load.", 1.0)
         except TrainingCancelled:
@@ -401,70 +374,38 @@ class TrainingManager:
             self.is_training = False
             self._current_proc = None
 
-    # Substrings that show up when the training subprocess dies from a native
-    # crash (e.g. a CUDA kernel access violation) rather than a clean Python
-    # exception. The vendored training tool's own exit code is useless for
-    # detecting this (see the comment in _run), so output content is the only
-    # signal available. Engine-agnostic — this exact mechanism was already
-    # validated against the RVC crash this machine is prone to.
-    _CRASH_SIGNATURES = (
-        "Windows fatal exception",
-        "Fatal Python error",
-        "Segmentation fault",
-    )
-
-    def _run_training(self, config_path: Path, epochs: int, on_progress) -> str:
+    def _run_training(self, exp_dir: Path, exp_name: str, epochs: int, on_progress) -> None:
         self._check_cancelled()
-        py = str(DDSP_VENV_PYTHON)
-        cmd = [py, "train_reflow.py", "-c", str(config_path)]
-        # PYTHONFAULTHANDLER makes a native crash print a low-level thread/stack
-        # dump before the process dies, instead of vanishing with no diagnostic
-        # output at all — that dump is what _CRASH_SIGNATURES looks for below.
-        env = {**os.environ, "PYTHONFAULTHANDLER": "1"}
+        py = str(TRAINING_VENV_PYTHON)
+        cmd = [
+            py, "infer/modules/train/train.py",
+            "-e", exp_name, "-sr", "40k", "-f0", "1", "-bs", "4",
+            "-te", str(epochs), "-se", str(epochs),
+            "-pg", "assets/pretrained_v2/f0G40k.pth", "-pd", "assets/pretrained_v2/f0D40k.pth",
+            "-l", "1", "-c", "0", "-sw", "0", "-v", VERSION,
+        ]
         proc = subprocess.Popen(
-            cmd, cwd=str(DDSP_TOOL_DIR), env=env,
+            cmd, cwd=str(TRAINING_TOOL_DIR),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
             **_popen_extra_kwargs(),
         )
         self._current_proc = proc
-        # Anchored to also require "epoch:" on the same line -- a bare
-        # "step:\s*(\d+)" also matches the rectified-flow sampler's own
-        # internal step counter during the post-epoch validation audio
-        # generation (e.g. "step: 100" out of a 100-step sampling loop),
-        # which isn't training progress at all. Confirmed empirically: without
-        # this, max_step_seen latched onto that unrelated 100 and every
-        # subsequent progress update falsely reported "Training (100/N)".
-        step_re = re.compile(r"epoch:\s*\d+.*step:\s*(\d+)")
+        epoch_re = re.compile(r"Epoch:\s*(\d+)")
         last_lines: list[str] = []
-        # DDSP-SVC's dataset can yield more than one batch per "epoch" for a
-        # real (non-trivial-length) training clip, so the step counter isn't
-        # always a clean 1:1 match with the "epoch" count reflected in
-        # train.epochs (confirmed empirically: step observed dropping back
-        # down mid-run before climbing past the target again). Track the
-        # running max so the reported fraction never visibly regresses, even
-        # though the underlying training is progressing correctly either way.
-        max_step_seen = 0
         for line in proc.stdout:
             last_lines.append(line)
-            if len(last_lines) > 300:
+            if len(last_lines) > 60:
                 last_lines.pop(0)
-            m = step_re.search(line)
+            m = epoch_re.search(line)
             if m:
-                max_step_seen = max(max_step_seen, int(m.group(1)))
+                epoch = int(m.group(1))
                 self._emit(
-                    on_progress, "train", f"Training ({max_step_seen}/{epochs})...",
-                    min(0.1 + 0.85 * max_step_seen / max(1, epochs), 0.99),
+                    on_progress, "train", f"Training ({epoch}/{epochs} epochs)...",
+                    min(0.2 + 0.75 * epoch / max(1, epochs), 0.99),
                 )
         proc.wait()
         self._current_proc = None
         if self._cancelled:
             raise TrainingCancelled()
-        tail = "".join(last_lines[-60:])
         if proc.returncode != 0:
-            raise TrainingError(f"Training process failed:\n{tail}")
-        if any(sig in "".join(last_lines) for sig in self._CRASH_SIGNATURES):
-            raise TrainingError(
-                "Training crashed (native error, likely a GPU/CUDA kernel "
-                f"failure) even though the process reported success:\n{tail}"
-            )
-        return tail
+            raise TrainingError(f"Training process failed:\n{''.join(last_lines[-40:])}")
