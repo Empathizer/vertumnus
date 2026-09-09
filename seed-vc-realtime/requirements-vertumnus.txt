@@ -11,15 +11,19 @@
 #   macOS (CPU/MPS):
 #     pip install torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0
 #   Windows with an NVIDIA GPU:
-#     Confirm your card's CUDA compute capability is actually covered by
-#     whatever torch/cu1xx build you install -- the RTX 5060 Ti (Blackwell,
-#     sm_120) needed the NIGHTLY cu128 line for Vertumnus's main RVC/DDSP
-#     backend (see backend/setup.bat and rvc_gpu_fix_resume.md); torch==2.4.0
-#     predates Blackwell entirely and may not have a working cu128 wheel at
-#     all. Test with check_gpu.py-style matmul first before assuming this
-#     pinned 2.4.0 works here -- if it doesn't, you'll need a newer
-#     torch/torchvision/torchaudio combination, and possibly to loosen the
-#     funasr/transformers pins below to match.
+#     CONFIRMED on the RTX 5060 Ti (Blackwell, sm_120):
+#       pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+#     torch==2.4.0 (the version below's original assumption) has NO cu128
+#     wheel at all -- that GPU generation postdates it. torch==2.11.0's
+#     STABLE cu128 line was enough (unlike the main RVC/DDSP backend, which
+#     needed the nightly line for this same GPU) -- confirmed via a real
+#     matmul test. transformers==4.46.3/funasr==1.4.14/modelscope==1.18.1
+#     below all installed and imported cleanly against torch 2.11 -- no pin
+#     loosening was actually needed. Use --index-url, NOT --extra-index-url:
+#     the latter lets pip silently fall back to PyPI's own CPU-only torch
+#     build instead of erroring, which is a real trap that was hit here.
+#     A different GPU/driver combination may still need a different
+#     torch version -- verify with a real matmul test, don't just assume.
 #
 # Then: pip install -r requirements-vertumnus.txt
 

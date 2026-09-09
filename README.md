@@ -395,11 +395,20 @@ python -m venv venv
 venv\Scripts\activate.bat   # or source venv/bin/activate on macOS/Linux
 
 REM Install torch FIRST, separately, matching your actual hardware -- see
-REM the comment at the top of requirements-vertumnus.txt for why, and for
-REM the specific Blackwell/RTX-5060-Ti risk (torch==2.4.0 predates that GPU
-REM generation; confirm a test matmul actually works before assuming it's
-REM fine, same as the main backend's own cu128/Blackwell story).
-pip install torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 --extra-index-url https://download.pytorch.org/whl/cu128
+REM the comment at the top of requirements-vertumnus.txt for why.
+REM
+REM CONFIRMED on the RTX 5060 Ti (Blackwell, sm_120): torch==2.4.0 has NO
+REM cu128 wheel at all (that GPU generation postdates it) -- torch==2.11.0
+REM does, and a test matmul succeeds with it; the STABLE cu128 line was
+REM enough here, unlike the main RVC/DDSP backend which needed the nightly
+REM line for the same GPU. Use --index-url, NOT --extra-index-url --
+REM --extra-index-url lets pip silently fall back to PyPI's own default
+REM CPU-only torch build instead of erroring, which is exactly what happened
+REM the first time this was tried (confirmed via torch.version.cuda being
+REM None after install despite the command "succeeding"). --index-url
+REM excludes that fallback entirely, so a CUDA-incompatible torch version
+REM just fails loudly instead of installing a silently-broken CPU build.
+pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 
 pip install -r requirements-vertumnus.txt
 ```
@@ -423,10 +432,21 @@ block size caused dropped/fragmented audio) versus seed-vc-realtime's own
 fast 0.3s default on an actual CUDA device, chosen automatically based on
 what `torch.cuda.is_available()` resolves to on the machine actually
 running the backend — no manual tuning needed when moving between
-machines. Measured end-to-end latency on Apple Silicon (MPS) was
-~2.5-3.5s; expected (not yet measured) to be roughly 1.1-1.5s on a real
-CUDA GPU per seed-vc-realtime's own latency formula
-(`2 × block_time + extra_time`) and its published GPU benchmarks.
+machines.
+
+Measured (not estimated) end-to-end latency:
+- Apple Silicon (MPS): ~2.5-3.5s.
+- RTX 5060 Ti, `block_time=0.3` (the CUDA default): **1.1s**, mean inference
+  ~80ms/block, clean audio, zero underruns after the pipeline's initial
+  buffer fills.
+- RTX 5060 Ti, `block_time=0.15` (manual override): **0.8s**, still clean —
+  a real, usable latency win if you want to try it.
+- RTX 5060 Ti, `block_time=0.1`: **do not use** — confirmed broken, not
+  just slow. At this chunk size the vendored engine's FunASR-based
+  streaming VAD gate never reports a detected speech segment (even for
+  clearly-voiced audio) and the engine mutes all output until it does, so
+  you get total silence. 0.15s is the practical floor for this fork, not a
+  tuning knob you can push arbitrarily low.
 
 ## 4. Running
 
