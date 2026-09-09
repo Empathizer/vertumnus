@@ -121,31 +121,28 @@ This app does not bundle any pretrained voices. You need:
 2. **Your voice model**: an RVC `.pth` file you trained yourself or that is
    licensed for your use, optionally with a matching `.index` file (same
    filename stem, e.g. `myvoice.pth` + `myvoice.index`). Drop both into
-   `backend/models/`, or train one directly from the app:
+   `backend/models/`, then pick it from the app's Voice model dropdown.
 
-   In the running app's **Train a new voice** section: Browse to any
-   recording on disk (needs your rights to that voice), give it a name, set
-   an epoch count (typical good-quality range is 200-300 for a ~5-10 minute
-   recording — far more practical on the RTX box than CPU), and click
-   **Start Training**. This drives the separate `ddsp_training/` tool (its
-   own venv — see "DDSP-SVC training tool setup" below) through
-   preprocessing, pitch/feature extraction, training, and copying the result
-   into `backend/models/`, with live progress, and the result appears
-   automatically in the Voice model dropdown when done — no manual file
-   copying. **New training always goes through DDSP-SVC, never RVC** — RVC
-   training crashes reliably on this machine's Blackwell (RTX 5060 Ti,
-   sm_120) GPU during the discriminator's backward pass, a genuine unfixed
-   PyTorch/CUDA kernel bug confirmed across stable and nightly torch builds
-   (see `rvc_training_gpu_issue_summary.md` for the full investigation).
-   DDSP-SVC's rectified-flow objective has no discriminator and doesn't hit
-   that kernel path. RVC real-time *inference* (loading an existing `.pth`
-   model, below) is unaffected and still works fine.
+   **There is no in-app training UI anymore** (it was removed — Seed-VC,
+   below, replaced the need for it for most day-to-day use). To train a new
+   RVC `.pth` from scratch, run the standalone `rvc_training/` tool directly
+   (see its own setup just below) or the standalone `ddsp_training/` tool
+   (see "DDSP-SVC training tool setup" further down) and copy the result
+   into `backend/models/` by hand — both are ordinary command-line tools,
+   just no longer wired into the app's UI. **Prefer RVC for training, not
+   DDSP-SVC** — DDSP-SVC's output quality had a real, confirmed ceiling in
+   testing (robotic/noisy at every tested `t_start`) and was only used
+   in-app while RVC training was broken on this machine's GPU; RVC real-time
+   *inference* (loading an existing `.pth` model, below) was never affected
+   by that and still works fine. RVC training on a Blackwell GPU (RTX 5060
+   Ti, sm_120) crashes during the discriminator's backward pass — a genuine
+   unfixed PyTorch/CUDA kernel bug, see `rvc_training_gpu_issue_summary.md`
+   and `rvc_gpu_fix_resume.md` — so train on CPU or a non-Blackwell GPU until
+   that's resolved, or use Seed-VC instead (no training needed at all).
 
-   The `rvc_training/` tool below is therefore only needed if you already
-   have (or are given) a pre-trained RVC model, or want to train RVC models
-   on a non-Blackwell GPU/CPU. For training new voices on this machine, skip
-   ahead to the DDSP-SVC section. First time only, the RVC tool needs its
-   own one-time setup:
+   The `rvc_training/` tool below is needed if you want to train your own
+   RVC `.pth`, or already have (or are given) a pre-trained one. First time
+   only, it needs its own one-time setup:
    ```
    git clone --branch 2.2.231006 --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc_training
    cd rvc_training
@@ -371,6 +368,65 @@ box without CUDA)** — confirmed by setting this up fresh on a Mac:
 
 Do not use models trained to clone a specific named real person without
 their consent/license — that's out of scope for this app.
+
+### Seed-VC (zero-shot voice, no training needed)
+
+An alternative engine: clone any voice instantly from one or more short
+(1-30s) reference clips, with no training step at all. Uses
+[seed-vc-realtime](https://github.com/jiaheguo521/seed-vc-realtime) (a fork
+with real-time engineering fixes over the original archived `Plachtaa/
+seed-vc`), vendored directly into this repo at `seed-vc-realtime/` — its
+source is tracked in git, but its `venv/` and downloaded model checkpoints
+are not (same reasoning as `rvc_training/`/`ddsp_training/`: too large,
+regenerate locally).
+
+It runs as a **separate subprocess with its own venv** (own pinned
+torch/transformers/funasr/modelscope — these would conflict with the main
+backend's RVC/DDSP dependencies), talked to over stdin/stdout by
+`backend/seedvc_engine/engine.py`. `AudioPipeline` still owns every actual
+audio device (mic, virtual mic, monitor) exactly as it does for RVC/DDSP —
+the subprocess only does the model math for each audio block.
+
+One-time setup:
+
+```
+cd seed-vc-realtime
+python -m venv venv
+venv\Scripts\activate.bat   # or source venv/bin/activate on macOS/Linux
+
+REM Install torch FIRST, separately, matching your actual hardware -- see
+REM the comment at the top of requirements-vertumnus.txt for why, and for
+REM the specific Blackwell/RTX-5060-Ti risk (torch==2.4.0 predates that GPU
+REM generation; confirm a test matmul actually works before assuming it's
+REM fine, same as the main backend's own cu128/Blackwell story).
+pip install torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 --extra-index-url https://download.pytorch.org/whl/cu128
+
+pip install -r requirements-vertumnus.txt
+```
+
+No model download step needed — `hf_utils.py` pulls the Seed-VC/CosyVoice/
+CamPlusPlus checkpoints from Hugging Face automatically on first run
+(several hundred MB, needs internet the first time only; cached in
+`seed-vc-realtime/checkpoints/` after that).
+
+In the app, under **Zero-shot voice (Seed-VC)**: Browse to one or more
+reference clips (pick the button again to add more) and click Load. Giving
+2-3 clean clips instead of one genuinely helps — they get concatenated
+(with short silence gaps) into one combined reference before use, which
+gives the model more phonetic variety to work from than a single short
+clip.
+
+**Latency is hardware-dependent and self-adjusting** — `block_time`
+defaults to 1.5s on CPU/MPS (needed on Apple Silicon specifically: MPS
+inference alone took ~800ms-1s per block during development, and a smaller
+block size caused dropped/fragmented audio) versus seed-vc-realtime's own
+fast 0.3s default on an actual CUDA device, chosen automatically based on
+what `torch.cuda.is_available()` resolves to on the machine actually
+running the backend — no manual tuning needed when moving between
+machines. Measured end-to-end latency on Apple Silicon (MPS) was
+~2.5-3.5s; expected (not yet measured) to be roughly 1.1-1.5s on a real
+CUDA GPU per seed-vc-realtime's own latency formula
+(`2 × block_time + extra_time`) and its published GPU benchmarks.
 
 ## 4. Running
 

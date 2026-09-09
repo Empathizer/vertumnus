@@ -31,6 +31,15 @@ rvc_training/
 ddsp_training/
 training_data/
 
+# seed-vc-realtime IS tracked (it's vendored source -- our own new files like
+# vertumnus_ipc_server.py plus small patches to realtime_vc_engine.py/
+# real-time-gui.py live there, see README) but its own venv and the
+# multi-GB HuggingFace checkpoints it downloads on first run are not --
+# same "set up locally per README" reasoning as rvc_training/ above.
+seed-vc-realtime/venv/
+seed-vc-realtime/checkpoints/
+seed-vc-realtime/__pycache__/
+
 # Backend startup diagnostic logs (written by the Tauri shell next to the
 # app, see frontend/src-tauri/src/main.rs's spawn_backend)
 tauri_backend_stdout.log

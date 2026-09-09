@@ -34,6 +34,12 @@ from ddsp_engine.streaming import DDSPRealtimeConverter
 from rvc.engine import HubertNotFoundError, RVCVoice
 from rvc.loader import ModelLoadError
 from rvc.streaming import RealtimeConverter
+from seedvc_engine.engine import (
+    SeedVCEngineError,
+    SeedVCNotFoundError,
+    SeedVCRealtimeConverter,
+    build_combined_reference,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +157,7 @@ class AudioPipeline:
         self.effect_chain: EffectChain | None = None
         self.mic_gate: MicNoiseGate | None = None
         self.voice: RVCVoice | DDSPVoice | None = None
-        self.converter: RealtimeConverter | DDSPRealtimeConverter | None = None
+        self.converter: RealtimeConverter | DDSPRealtimeConverter | SeedVCRealtimeConverter | None = None
         self.latency = LatencyStats()
         self.underrun_count = 0
         self.muted = False
@@ -322,7 +328,7 @@ class AudioPipeline:
 
     def load_voice(
         self,
-        pth_path: str,
+        pth_path: str | list[str],
         engine: str = "rvc",
         index_path: str | None = None,
         config_path: str | None = None,
@@ -336,10 +342,21 @@ class AudioPipeline:
         t_start: float = 0.3,
         sampling_method: str = "euler",
     ) -> None:
-        check_cuda_device(self.torch_device)
+        # seedvc's subprocess manages its own device internally (see
+        # seedvc_engine/engine.py) -- this backend process's torch_device is
+        # irrelevant to it, so skip the check that exists for RVC/DDSP running
+        # in-process on self.torch_device.
+        if engine != "seedvc":
+            check_cuda_device(self.torch_device)
         try:
             if engine == "ddsp":
                 voice = DDSPVoice(model_path=pth_path, device=self.torch_device)
+            elif engine == "seedvc":
+                # pth_path is repurposed as the zero-shot reference audio clip
+                # here -- there's no separate "voice model" object to load
+                # first the way RVC/DDSP have; the converter IS the loaded
+                # model, constructed directly below.
+                voice = None
             else:
                 voice = RVCVoice(
                     pth_path=pth_path,
@@ -362,6 +379,12 @@ class AudioPipeline:
         if was_running:
             self.stop()
 
+        # A stale seed-vc-realtime subprocess would otherwise leak every time
+        # the user switches voices/engines -- RVC/DDSP converters own no
+        # external process, so this is a no-op for them.
+        if hasattr(self.converter, "close"):
+            self.converter.close()
+
         self.voice = voice
         if engine == "ddsp":
             self.converter = DDSPRealtimeConverter(
@@ -375,6 +398,39 @@ class AudioPipeline:
                 t_start=t_start,
                 sampling_method=sampling_method,
             )
+            sample_rate = voice.target_sample_rate
+        elif engine == "seedvc":
+            try:
+                reference_audio_path = build_combined_reference(
+                    pth_path if isinstance(pth_path, list) else [pth_path]
+                )
+                # Confirmed on this Mac (MPS): inference alone takes ~800ms+ per
+                # block, well over seed-vc-realtime's own 0.3s default -- by the
+                # time a synchronous process_block() IPC call returns, the input
+                # queue (worker_loop's non-blocking drop-oldest push) has already
+                # been overwritten several times over, so only tiny fragments of
+                # what was actually said ever reach the converter ("a little
+                # beep" instead of full speech). A much larger block captures a
+                # real, complete chunk of speech even though it takes longer to
+                # come back. This is a slow-hardware workaround, not a universal
+                # improvement -- a real CUDA GPU (e.g. the target RTX 5060 Ti)
+                # should run inference fast enough to not need it, so only apply
+                # it when this process isn't actually running on CUDA. Checked
+                # against self.torch_device (this process's own detected device)
+                # rather than hardcoding by OS, since that's what actually
+                # determines seed-vc-realtime's own inference speed -- it
+                # auto-selects cuda > mps > cpu the same way on every platform.
+                default_block_time = 0.3 if self.torch_device.type == "cuda" else 1.5
+                self.converter = SeedVCRealtimeConverter(
+                    reference_audio_path=reference_audio_path,
+                    diffusion_steps=infer_step if infer_step != 100 else 10,
+                    block_time=block_time if block_time is not None else default_block_time,
+                    crossfade_time=crossfade_time if crossfade_time is not None else 0.05,
+                    extra_time=extra_time if extra_time is not None else 0.5,
+                )
+            except (SeedVCNotFoundError, SeedVCEngineError) as e:
+                raise PipelineError("model_not_found", str(e)) from e
+            sample_rate = self.converter.target_sample_rate
         else:
             self.converter = RealtimeConverter(
                 voice,
@@ -385,7 +441,8 @@ class AudioPipeline:
                 f0_up_key=f0_up_key,
                 f0_method=f0_method,
             )
-        self.effect_chain = EffectChain(sample_rate=voice.target_sample_rate)
+            sample_rate = voice.target_sample_rate
+        self.effect_chain = EffectChain(sample_rate=sample_rate)
 
         if was_running:
             self.start(self._last_input_device, self._last_output_device, self._last_monitor_device)
@@ -394,6 +451,8 @@ class AudioPipeline:
         was_running = self._running.is_set()
         if was_running:
             self.stop()
+        if hasattr(self.converter, "close"):
+            self.converter.close()
         self.voice = None
         self.converter = None
         if was_running:
@@ -607,7 +666,15 @@ class AudioPipeline:
             self._file_feeder_thread.join(timeout=2.0)
             self._file_feeder_thread = None
         if self._worker_thread is not None:
-            self._worker_thread.join(timeout=2.0)
+            # A single in-flight process_block() call can legitimately take
+            # several seconds with the Seed-VC engine's larger block sizes
+            # (see load_voice()'s seedvc branch) -- the worker can't notice
+            # the stop signal until that call returns, so 2s wasn't enough:
+            # join() would time out and this method would proceed to close
+            # the streams while the old thread was still alive in the
+            # background (orphaned, not actually stopped), which is what
+            # made Stop look broken/unresponsive.
+            self._worker_thread.join(timeout=15.0)
             self._worker_thread = None
         for stream in (self._input_stream, self._output_stream):
             if stream is not None:
@@ -699,6 +766,16 @@ class AudioPipeline:
                 import traceback
                 traceback.print_exc()
                 converted = np.zeros_like(mono)
+
+            if not np.isfinite(converted).all():
+                # A NaN/Inf slipping through here (confirmed happening live
+                # with the Seed-VC engine on certain blocks -- not caught
+                # above since numpy/torch produce NaN silently rather than
+                # raising) would otherwise crash librosa.resample() below
+                # ("Audio buffer is not finite everywhere") and kill this
+                # entire worker thread outright, going permanently silent
+                # instead of just glitching one block.
+                converted = np.nan_to_num(converted, nan=0.0, posinf=0.0, neginf=0.0)
 
             self.latency.total_ms = (time.perf_counter() - t0) * 1000
 

@@ -5,7 +5,6 @@ import {
   DeviceInfo,
   EffectParams,
   ErrorPayload,
-  TrainingStage,
   VoiceModelInfo,
 } from "./backend";
 
@@ -83,6 +82,7 @@ export default function App() {
 
   const [voiceModels, setVoiceModels] = useState<VoiceModelInfo[]>([]);
   const [selectedVoice, setSelectedVoice] = useState<string>("");
+  const [seedvcReferenceFiles, setSeedvcReferenceFiles] = useState<string[]>([]);
   const [pitchKey, setPitchKey] = useState(0);
   const [voiceLoaded, setVoiceLoaded] = useState<string | null>(null);
 
@@ -96,14 +96,6 @@ export default function App() {
   const [testAudioFiles, setTestAudioFiles] = useState<string[]>([]);
   const [selectedTestFile, setSelectedTestFile] = useState<string>("");
   const [usingFileInput, setUsingFileInput] = useState(false);
-
-  const [trainSourceFiles, setTrainSourceFiles] = useState<string[]>([]);
-  const [trainVoiceName, setTrainVoiceName] = useState<string>("");
-  const [trainEpochs, setTrainEpochs] = useState<number>(20);
-  const [isTraining, setIsTraining] = useState(false);
-  const [trainStage, setTrainStage] = useState<TrainingStage | null>(null);
-  const [trainMessage, setTrainMessage] = useState<string>("");
-  const [trainFraction, setTrainFraction] = useState<number>(0);
 
   const effectsDebounce = useRef<number | null>(null);
 
@@ -170,15 +162,8 @@ export default function App() {
         case "latency":
           setLatency(msg);
           break;
-        case "training_progress":
-          setTrainStage(msg.stage);
-          setTrainMessage(msg.message);
-          setTrainFraction(msg.fraction);
-          setIsTraining(msg.stage !== "done" && msg.stage !== "error");
-          break;
         case "error":
           setError(msg);
-          setIsTraining(false);
           break;
       }
     });
@@ -240,46 +225,6 @@ export default function App() {
     });
   }
 
-  async function handleBrowseTrainingFile() {
-    // multiple: true — more total training minutes and more speech variety
-    // (different sentences/tones across several recordings) generally
-    // improves voice fidelity more than any single code fix. Browsing again
-    // ADDS to the current selection rather than replacing it, so building up
-    // a set of recordings across several picks works naturally.
-    const picked = await openFileDialog({
-      multiple: true,
-      filters: [{ name: "Audio", extensions: ["wav", "mp3", "mp4", "m4a", "flac", "ogg", "aiff"] }],
-    });
-    if (picked === null) return;
-    const newPaths = Array.isArray(picked) ? picked : [picked];
-    setTrainSourceFiles((prev) => {
-      const wasEmpty = prev.length === 0;
-      const combined = [...prev, ...newPaths.filter((p) => !prev.includes(p))];
-      if (wasEmpty && trainVoiceName === "" && combined.length > 0) {
-        const base = basename(combined[0]);
-        setTrainVoiceName(base.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_"));
-      }
-      return combined;
-    });
-  }
-
-  function handleRemoveTrainingFile(path: string) {
-    setTrainSourceFiles((prev) => prev.filter((p) => p !== path));
-  }
-
-  function handleStartTraining() {
-    if (trainSourceFiles.length === 0 || trainVoiceName.trim() === "" || isTraining) return;
-    setIsTraining(true);
-    setTrainStage(null);
-    setTrainMessage("Starting...");
-    setTrainFraction(0);
-    client.send({
-      type: "start_training",
-      source_file_paths: trainSourceFiles,
-      voice_name: trainVoiceName.trim(),
-      epochs: trainEpochs,
-    });
-  }
 
   function handleLoadVoice(pth: string) {
     setSelectedVoice(pth);
@@ -298,6 +243,33 @@ export default function App() {
       engine: model.engine,
       index_path: model.index_path,
       config_path: model.config_path,
+      f0_up_key: pitchKey,
+    });
+  }
+
+  async function handleBrowseSeedVCReference() {
+    const picked = await openFileDialog({
+      multiple: true,
+      filters: [{ name: "Audio", extensions: ["wav", "mp3", "mp4", "m4a", "flac", "ogg", "aiff"] }],
+    });
+    if (typeof picked === "string") {
+      setSeedvcReferenceFiles((prev) => [...prev, picked]);
+    } else if (Array.isArray(picked)) {
+      setSeedvcReferenceFiles((prev) => [...prev, ...picked]);
+    }
+  }
+
+  function handleRemoveSeedVCReference(path: string) {
+    setSeedvcReferenceFiles((prev) => prev.filter((p) => p !== path));
+  }
+
+  function handleLoadSeedVC() {
+    if (seedvcReferenceFiles.length === 0) return;
+    setSelectedVoice(""); // only one converter can be active -- clear the trained-model dropdown
+    client.send({
+      type: "load_voice",
+      pth_path: seedvcReferenceFiles,
+      engine: "seedvc",
       f0_up_key: pitchKey,
     });
   }
@@ -486,25 +458,21 @@ export default function App() {
       </section>
 
       <section>
-        <h2>Train a new voice</h2>
+        <h2>Zero-shot voice (Seed-VC)</h2>
         <div className="row">
-          <button onClick={handleBrowseTrainingFile} disabled={isTraining}>
-            {trainSourceFiles.length === 0 ? "Browse..." : "Add more..."}
-          </button>
-          {trainSourceFiles.length === 0 && (
-            <span className="hint">No source recordings selected</span>
-          )}
+          <button onClick={handleBrowseSeedVCReference}>Browse...</button>
+          <span className="hint">
+            {seedvcReferenceFiles.length === 0
+              ? "No reference clips selected"
+              : `${seedvcReferenceFiles.length} clip(s) selected`}
+          </span>
         </div>
-        {trainSourceFiles.length > 0 && (
+        {seedvcReferenceFiles.length > 0 && (
           <ul className="training-file-list">
-            {trainSourceFiles.map((path) => (
+            {seedvcReferenceFiles.map((path) => (
               <li key={path}>
-                <span>{basename(path)}</span>
-                <button
-                  className="danger small"
-                  onClick={() => handleRemoveTrainingFile(path)}
-                  disabled={isTraining}
-                >
+                {basename(path)}
+                <button className="small" onClick={() => handleRemoveSeedVCReference(path)}>
                   Remove
                 </button>
               </li>
@@ -512,60 +480,16 @@ export default function App() {
           </ul>
         )}
         <div className="row">
-          <label>
-            Voice name
-            <input
-              type="text"
-              value={trainVoiceName}
-              onChange={(e) => setTrainVoiceName(e.target.value)}
-              disabled={isTraining}
-              placeholder="e.g. myvoice"
-            />
-          </label>
-          <label>
-            Epochs
-            <input
-              type="number"
-              min={1}
-              max={1000}
-              value={trainEpochs}
-              onChange={(e) => setTrainEpochs(Number(e.target.value))}
-              disabled={isTraining}
-            />
-          </label>
-        </div>
-        <div className="row">
-          <button
-            onClick={handleStartTraining}
-            disabled={isTraining || trainSourceFiles.length === 0 || trainVoiceName.trim() === ""}
-          >
-            {isTraining ? "Training..." : "Start Training"}
+          <button onClick={handleLoadSeedVC} disabled={seedvcReferenceFiles.length === 0}>
+            Load
           </button>
-          {isTraining && (
-            <button className="danger" onClick={() => client.send({ type: "cancel_training" })}>
-              Cancel
-            </button>
-          )}
         </div>
         <p className="hint">
-          Pick one or more recordings of the voice you want to clone (needs your rights to that voice — your own
-          recording, or one you're licensed to use — combining several gives the model more to learn from). Trains an
-          RVC voice model (GPU if available, CPU otherwise — CPU is much slower). The trained model appears
-          automatically in the Voice model dropdown above when done.
+          Clone any voice instantly from 1-30 second reference clip(s) — no training needed. Adding 2-3 clean
+          clips (different sentences) instead of one usually improves how well it matches you. Needs your
+          rights to the voice (your own recording, or one you're licensed to use). Quality/pacing tradeoff is
+          real-time capable but slower on this Mac (CPU/MPS) than on a dedicated NVIDIA GPU.
         </p>
-        {(isTraining || trainStage) && (
-          <div className="training-progress">
-            <div className="training-progress-bar">
-              <div
-                className="training-progress-fill"
-                style={{ width: `${Math.round(trainFraction * 100)}%` }}
-              />
-            </div>
-            <p className={`hint ${trainStage === "error" ? "error-text" : trainStage === "done" ? "ok-text" : ""}`}>
-              {trainMessage}
-            </p>
-          </div>
-        )}
       </section>
 
       <section>

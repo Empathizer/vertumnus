@@ -178,45 +178,22 @@ button.danger:hover:not(:disabled) {
   list-style: none;
   margin: 6px 0 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  font-size: 13px;
 }
 .training-file-list li {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 13px;
-  padding: 4px 8px;
-  background: var(--input-bg);
-  border-radius: 4px;
+  padding: 3px 0;
 }
 button.small {
   padding: 2px 8px;
   font-size: 12px;
 }
+
 .ok-text {
   color: var(--ok);
-}
-.error-text {
-  color: var(--danger);
-}
-
-.training-progress {
-  margin-top: 10px;
-}
-.training-progress-bar {
-  height: 8px;
-  border-radius: 4px;
-  background: var(--input-bg);
-  overflow: hidden;
-  border: 1px solid var(--panel-border);
-}
-.training-progress-fill {
-  height: 100%;
-  background: var(--accent);
-  transition: width 0.3s ease;
 }
 
 .banner {

@@ -167,8 +167,8 @@ class EffectChain:
         # actually sounds).
         self._pitch = pedalboard.PitchShift(semitones=0.0)
         self._timbre = pedalboard.PeakFilter(cutoff_frequency_hz=2500.0, gain_db=0.0, q=1.8)
-        self._softness_a = pedalboard.LowpassFilter(cutoff_frequency_hz=20000.0)
-        self._softness_b = pedalboard.LowpassFilter(cutoff_frequency_hz=20000.0)
+        self._softness_a = pedalboard.LowpassFilter(cutoff_frequency_hz=self._safe_cutoff(20000.0))
+        self._softness_b = pedalboard.LowpassFilter(cutoff_frequency_hz=self._safe_cutoff(20000.0))
         self._sharpness = pedalboard.HighShelfFilter(cutoff_frequency_hz=3500.0, gain_db=0.0, q=1.0)
         self._volume = pedalboard.Gain(gain_db=0.0)
         # Output Volume goes up to +24dB (16x amplitude) and nothing upstream
@@ -196,6 +196,22 @@ class EffectChain:
         self._history = np.zeros(self._overlap, dtype=np.float32)
         self._pending_tail: np.ndarray | None = None
 
+    def _safe_cutoff(self, hz: float) -> float:
+        """Clamps a filter cutoff to safely below this chain's Nyquist
+        frequency (sample_rate / 2). A cutoff at or above Nyquist is
+        mathematically invalid for a digital filter's coefficient
+        calculation -- confirmed empirically as the actual cause of
+        Seed-VC's silent-looking output (it's not silence, it's NaN,
+        caught by the nan_to_num safety net in AudioPipeline._worker_loop
+        and pipeline.py's process_block wrapper): the default Softness
+        cutoff (20000Hz) exceeds Nyquist at Seed-VC's 22050Hz sample rate
+        (11025Hz), which RVC (40000Hz) and DDSP (44100Hz) never hit since
+        their Nyquist is comfortably above 20000Hz. 0.49 leaves a safety
+        margin rather than clamping to exactly 0.5x, which can still be
+        numerically unstable for some filter implementations.
+        """
+        return min(hz, self.sample_rate * 0.49)
+
     def update(self, **kwargs) -> None:
         with self._lock:
             for key, value in kwargs.items():
@@ -205,12 +221,31 @@ class EffectChain:
 
             self._pitch.semitones = self.params.pitch_semitones
             self._timbre.gain_db = self.params.timbre_db
-            self._softness_a.cutoff_frequency_hz = self.params.softness_hz
-            self._softness_b.cutoff_frequency_hz = self.params.softness_hz
+            self._softness_a.cutoff_frequency_hz = self._safe_cutoff(self.params.softness_hz)
+            self._softness_b.cutoff_frequency_hz = self._safe_cutoff(self.params.softness_hz)
             self._sharpness.gain_db = self.params.sharpness_db
             self._volume.gain_db = self.params.volume_db
 
+    # Confirmed empirically: pedalboard's Pedalboard.__call__ (Rubber Band's
+    # PitchShift underneath) silently returns all-zero output when fed a
+    # single very large call -- fine at RVC/DDSP's ~0.25-0.5s block sizes,
+    # but Seed-VC's real-time-throughput-driven 1.5s blocks (see
+    # seedvc_engine's load_voice() comment) hit this every time. Splitting
+    # into safe-sized pieces and reusing the crossfade-continuity mechanism
+    # below (already designed to stitch separate calls together) fixes this
+    # for any block size without changing behavior for normal-sized calls
+    # (single iteration, unchanged).
+    _MAX_BOARD_CHUNK_SECONDS = 0.5
+
     def process(self, audio: np.ndarray) -> np.ndarray:
+        max_chunk = max(self._overlap + 1, int(self.sample_rate * self._MAX_BOARD_CHUNK_SECONDS))
+        if len(audio) <= max_chunk:
+            return self._process_chunk(audio)
+        return np.concatenate([
+            self._process_chunk(audio[i : i + max_chunk]) for i in range(0, len(audio), max_chunk)
+        ])
+
+    def _process_chunk(self, audio: np.ndarray) -> np.ndarray:
         n = len(audio)
         overlap = self._overlap
         with self._lock:
