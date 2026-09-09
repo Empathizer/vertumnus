@@ -50,7 +50,7 @@ export type BackendMessage =
   | { type: "preset_loaded"; name: string; data: { effects?: Partial<EffectParams>; voice_pth?: string; f0_up_key?: number } }
   | { type: "status"; running: boolean; file_input?: boolean }
   | { type: "file_playback_finished" }
-  | { type: "voice_loaded"; pth_path: string }
+  | { type: "voice_loaded"; pth_path: string | string[] }
   | { type: "voice_unloaded" }
   | { type: "latency"; model_ms: number; total_ms: number; underruns: number }
   | { type: "training_progress"; stage: TrainingStage; message: string; fraction: number }

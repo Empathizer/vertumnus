@@ -69,6 +69,28 @@ def _on_file_finished() -> None:
 
 pipeline.on_file_finished = _on_file_finished
 
+
+def _on_converter_error(message: str) -> None:
+    # Called from the worker thread after repeated conversion failures (e.g.
+    # a crashed seed-vc-realtime subprocess) -- without this, Start kept
+    # showing as running while silently producing dead air forever. Hop
+    # back onto the event loop to stop the pipeline and surface a real
+    # error banner instead.
+    if main_loop is None:
+        return
+
+    def _handle():
+        pipeline.stop()
+        asyncio.create_task(broadcast({"type": "status", "running": False}))
+        asyncio.create_task(broadcast(error_payload(
+            "unknown", f"Voice conversion stopped unexpectedly: {message}"
+        )))
+
+    main_loop.call_soon_threadsafe(_handle)
+
+
+pipeline.on_converter_error = _on_converter_error
+
 training_manager = training_module.TrainingManager()
 
 

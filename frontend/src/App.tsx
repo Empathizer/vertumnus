@@ -153,7 +153,13 @@ export default function App() {
           setTestAudioFiles(msg.files);
           break;
         case "voice_loaded":
-          setVoiceLoaded(msg.pth_path);
+          // pth_path is a single path for RVC/DDSP but an array for Seed-VC
+          // (multi reference-clip support) -- normalize to one display
+          // string here so render sites never need to know which engine
+          // loaded it.
+          setVoiceLoaded(
+            Array.isArray(msg.pth_path) ? msg.pth_path.map(basename).join(", ") : msg.pth_path
+          );
           setError(null);
           break;
         case "voice_unloaded":
@@ -443,7 +449,7 @@ export default function App() {
           Drop .pth (and optional same-named .index) files into <code>backend/models/</code> for RVC voices, or a
           folder containing model.pt + config.yaml for DDSP-SVC voices, then Refresh.
         </p>
-        {voiceLoaded && <p className="hint ok-text">Loaded: {basename(voiceLoaded)}</p>}
+        {voiceLoaded && <p className="hint ok-text">Loaded: {voiceLoaded}</p>}
         <label>
           Pitch key ({pitchKey > 0 ? "+" : ""}
           {pitchKey} semitones)

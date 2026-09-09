@@ -174,6 +174,7 @@ class AudioPipeline:
 
         self._file_feeder_thread: threading.Thread | None = None
         self.on_file_finished = None  # optional callback, set by the server layer
+        self.on_converter_error = None  # optional callback, set by the server layer
         self.using_file_input = False
 
     def _resolve_device_index(self, device: int, expected_name: str | None, want_input: bool) -> int:
@@ -323,6 +324,36 @@ class AudioPipeline:
         except sd.PortAudioError as e:
             raise PipelineError("device_not_found", f"Failed to open audio device: {e}") from e
         return stream, resampler
+
+    # A device just released by a previous stream's close() isn't always
+    # immediately reusable -- confirmed empirically on Windows/DirectSound:
+    # a Stop immediately followed by Start on the same CABLE device can hit
+    # "Unanticipated host error [PaErrorCode -9999]: 'DirectSound error'"
+    # even though the device is genuinely free a couple hundred ms later.
+    # Short retry-with-backoff absorbs that race instead of surfacing it as
+    # a hard failure on every quick Stop -> Start.
+    _STREAM_START_RETRY_DELAYS_S = (0.0, 0.15, 0.3, 0.6)
+
+    def _start_stream_with_retry(self, stream: sd.Stream, label: str) -> None:
+        last_error: sd.PortAudioError | None = None
+        for attempt, delay in enumerate(self._STREAM_START_RETRY_DELAYS_S):
+            if delay:
+                time.sleep(delay)
+            try:
+                stream.start()
+                return
+            except sd.PortAudioError as e:
+                last_error = e
+                logger.warning("Starting %s stream failed (attempt %d/%d): %s",
+                                label, attempt + 1, len(self._STREAM_START_RETRY_DELAYS_S), e)
+        raise PipelineError(
+            "device_not_found",
+            f"Failed to start {label} audio stream after retries: {last_error}. "
+            f"Another application may have exclusive control of this device -- close "
+            f"other apps using it, or in Windows Sound settings > this device's "
+            f"Properties > Advanced tab, uncheck 'Allow applications to take "
+            f"exclusive control of this device'.",
+        ) from last_error
 
     # -- model lifecycle ----------------------------------------------------
 
@@ -532,8 +563,16 @@ class AudioPipeline:
             target=self._worker_loop, args=(running_event, samplerate, input_device_samplerate), daemon=True
         )
         self._worker_thread.start()
-        self._input_stream.start()
-        self._output_stream.start()
+        try:
+            self._start_stream_with_retry(self._input_stream, "input")
+            self._start_stream_with_retry(self._output_stream, "output")
+        except PipelineError:
+            # Don't leave a half-started session (worker thread + one open
+            # stream) running in the background on a failed Start -- clean
+            # up fully so the next Start attempt isn't fighting our own
+            # leftover state on top of whatever blocked this one.
+            self.stop()
+            raise
 
         # Best-effort: only meaningful for live mic capture (not
         # start_from_file, which never touches a real microphone), and never
@@ -597,7 +636,11 @@ class AudioPipeline:
             target=self._worker_loop, args=(running_event, samplerate, samplerate), daemon=True
         )
         self._worker_thread.start()
-        self._output_stream.start()
+        try:
+            self._start_stream_with_retry(self._output_stream, "output")
+        except PipelineError:
+            self.stop()
+            raise
 
         self._file_feeder_thread = threading.Thread(
             target=self._file_feeder_loop, args=(audio, blocksize, samplerate, running_event), daemon=True
@@ -645,7 +688,11 @@ class AudioPipeline:
         self._monitor_stream, self._monitor_resampler = self._open_resampled_output(
             monitor_device, samplerate, blocksize
         )
-        self._monitor_stream.start()
+        try:
+            self._start_stream_with_retry(self._monitor_stream, "monitor")
+        except PipelineError:
+            self.disable_monitor()
+            raise
 
     def disable_monitor(self) -> None:
         if self._monitor_stream is not None:
@@ -719,6 +766,8 @@ class AudioPipeline:
         self, running_event: threading.Event, processing_samplerate: int, device_samplerate: int
     ) -> None:
         needs_resample = device_samplerate != processing_samplerate
+        consecutive_converter_failures = 0
+        error_reported = False
         while running_event.is_set():
             try:
                 mono = self._in_queue.get(timeout=0.5)
@@ -762,10 +811,24 @@ class AudioPipeline:
 
                 if gate_gain is not None:
                     converted = converted * gate_gain
-            except Exception:
+                consecutive_converter_failures = 0
+                error_reported = False
+            except Exception as e:
                 import traceback
                 traceback.print_exc()
                 converted = np.zeros_like(mono)
+                consecutive_converter_failures += 1
+                # A single bad block (e.g. a rare NaN edge case elsewhere in
+                # this try) is fine to just drop -- but repeated failures
+                # mean the converter itself has died (confirmed in the
+                # field: seed-vc-realtime's subprocess crashing left this
+                # loop silently emitting zeros forever, with Start still
+                # showing as running and no indication anything was wrong).
+                # Surface it once so the user sees a real error instead of
+                # indefinite dead air.
+                if consecutive_converter_failures >= 3 and not error_reported and self.on_converter_error is not None:
+                    error_reported = True
+                    self.on_converter_error(str(e))
 
             if not np.isfinite(converted).all():
                 # A NaN/Inf slipping through here (confirmed happening live
