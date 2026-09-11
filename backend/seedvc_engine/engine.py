@@ -1,19 +1,19 @@
 """Wraps the seed-vc-realtime subprocess (vertumnus_ipc_server.py) behind the
-same interface rvc/streaming.py's RealtimeConverter and ddsp_engine/streaming.py's
-DDSPRealtimeConverter already expose, so AudioPipeline can use it as a drop-in
-converter without any changes to its worker loop, dual-output (virtual mic +
-monitor) routing, noise gate, or effect chain.
+same interface rvc/streaming.py's RealtimeConverter already exposes, so
+AudioPipeline can use it as a drop-in converter without any changes to its
+worker loop, dual-output (virtual mic + monitor) routing, noise gate, or
+effect chain.
 
 seed-vc-realtime lives in its own venv (own pinned torch/transformers/funasr/
-modelscope versions that would conflict with backend/venv's RVC/DDSP
-dependencies -- same isolation reasoning as rvc_training/ and ddsp_training/),
-so this talks to it as a subprocess over stdin/stdout rather than importing it
-directly. Unlike RVC/DDSP, this process doesn't touch any audio device itself
--- AudioPipeline owns the microphone and all outputs, and just pipes blocks of
-audio through this one for the model math. That split (rather than driving
-seed-vc-realtime's own start_stream()/stop_stream(), which owns exactly one
-input+output device pair) is what lets Vertumnus keep its existing
-virtual-mic + separate self-monitor dual output working for this engine too.
+modelscope versions that would conflict with backend/venv's RVC dependencies
+-- same isolation reasoning as rvc_training/), so this talks to it as a
+subprocess over stdin/stdout rather than importing it directly. Unlike RVC,
+this process doesn't touch any audio device itself -- AudioPipeline owns the
+microphone and all outputs, and just pipes blocks of audio through this one
+for the model math. That split (rather than driving seed-vc-realtime's own
+start_stream()/stop_stream(), which owns exactly one input+output device
+pair) is what lets Vertumnus keep its existing virtual-mic + separate
+self-monitor dual output working for this engine too.
 """
 import json
 import os
@@ -95,7 +95,7 @@ def build_combined_reference(paths: list[str]) -> str:
 
 
 class SeedVCRealtimeConverter:
-    """Same duck-typed interface as RealtimeConverter/DDSPRealtimeConverter:
+    """Same duck-typed interface as RealtimeConverter:
     .target_sample_rate, .block_frame, .last_infer_ms, .f0_up_key (unused here
     -- Seed-VC's zero-shot cloning has no pitch-shift knob, but pipeline.py's
     set_voice_pitch() sets this attribute unconditionally, so it must exist),

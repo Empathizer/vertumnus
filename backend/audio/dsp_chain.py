@@ -205,8 +205,8 @@ class EffectChain:
         caught by the nan_to_num safety net in AudioPipeline._worker_loop
         and pipeline.py's process_block wrapper): the default Softness
         cutoff (20000Hz) exceeds Nyquist at Seed-VC's 22050Hz sample rate
-        (11025Hz), which RVC (40000Hz) and DDSP (44100Hz) never hit since
-        their Nyquist is comfortably above 20000Hz. 0.49 leaves a safety
+        (11025Hz), which RVC (40000Hz) never hits since its Nyquist is
+        comfortably above 20000Hz. 0.49 leaves a safety
         margin rather than clamping to exactly 0.5x, which can still be
         numerically unstable for some filter implementations.
         """
@@ -228,7 +228,7 @@ class EffectChain:
 
     # Confirmed empirically: pedalboard's Pedalboard.__call__ (Rubber Band's
     # PitchShift underneath) silently returns all-zero output when fed a
-    # single very large call -- fine at RVC/DDSP's ~0.25-0.5s block sizes,
+    # single very large call -- fine at RVC's ~0.25s block size,
     # but Seed-VC's real-time-throughput-driven 1.5s blocks (see
     # seedvc_engine's load_voice() comment) hit this every time. Splitting
     # into safe-sized pieces and reusing the crossfade-continuity mechanism

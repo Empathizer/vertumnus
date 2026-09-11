@@ -28,9 +28,6 @@ import torch
 from audio import devices as devices_module
 from audio.dsp_chain import EffectChain, MicNoiseGate
 from audio import system_default_mic
-from ddsp_engine.engine import DDSPNotFoundError, DDSPVoice
-from ddsp_engine.loader import ModelLoadError as DDSPModelLoadError
-from ddsp_engine.streaming import DDSPRealtimeConverter
 from rvc.engine import HubertNotFoundError, RVCVoice
 from rvc.loader import ModelLoadError
 from rvc.streaming import RealtimeConverter
@@ -156,8 +153,8 @@ class AudioPipeline:
         self.torch_device = torch_device
         self.effect_chain: EffectChain | None = None
         self.mic_gate: MicNoiseGate | None = None
-        self.voice: RVCVoice | DDSPVoice | None = None
-        self.converter: RealtimeConverter | DDSPRealtimeConverter | SeedVCRealtimeConverter | None = None
+        self.voice: RVCVoice | None = None
+        self.converter: RealtimeConverter | SeedVCRealtimeConverter | None = None
         self.latency = LatencyStats()
         self.underrun_count = 0
         self.muted = False
@@ -362,7 +359,6 @@ class AudioPipeline:
         pth_path: str | list[str],
         engine: str = "rvc",
         index_path: str | None = None,
-        config_path: str | None = None,
         index_rate: float = 0.75,
         f0_up_key: int = 0,
         f0_method: str = "harvest",
@@ -370,23 +366,19 @@ class AudioPipeline:
         crossfade_time: float | None = None,
         extra_time: float | None = None,
         infer_step: int = 100,
-        t_start: float = 0.3,
-        sampling_method: str = "euler",
     ) -> None:
         # seedvc's subprocess manages its own device internally (see
         # seedvc_engine/engine.py) -- this backend process's torch_device is
-        # irrelevant to it, so skip the check that exists for RVC/DDSP running
+        # irrelevant to it, so skip the check that exists for RVC running
         # in-process on self.torch_device.
         if engine != "seedvc":
             check_cuda_device(self.torch_device)
         try:
-            if engine == "ddsp":
-                voice = DDSPVoice(model_path=pth_path, device=self.torch_device)
-            elif engine == "seedvc":
+            if engine == "seedvc":
                 # pth_path is repurposed as the zero-shot reference audio clip
                 # here -- there's no separate "voice model" object to load
-                # first the way RVC/DDSP have; the converter IS the loaded
-                # model, constructed directly below.
+                # first the way RVC has; the converter IS the loaded model,
+                # constructed directly below.
                 voice = None
             else:
                 voice = RVCVoice(
@@ -395,7 +387,7 @@ class AudioPipeline:
                     index_path=index_path,
                     index_rate=index_rate,
                 )
-        except (ModelLoadError, HubertNotFoundError, DDSPModelLoadError, DDSPNotFoundError) as e:
+        except (ModelLoadError, HubertNotFoundError) as e:
             raise PipelineError("model_not_found", str(e)) from e
         except RuntimeError as e:
             if "CUDA" in str(e) or "no kernel image" in str(e):
@@ -411,26 +403,13 @@ class AudioPipeline:
             self.stop()
 
         # A stale seed-vc-realtime subprocess would otherwise leak every time
-        # the user switches voices/engines -- RVC/DDSP converters own no
-        # external process, so this is a no-op for them.
+        # the user switches voices/engines -- the RVC converter owns no
+        # external process, so this is a no-op for it.
         if hasattr(self.converter, "close"):
             self.converter.close()
 
         self.voice = voice
-        if engine == "ddsp":
-            self.converter = DDSPRealtimeConverter(
-                voice,
-                self.torch_device,
-                block_time=block_time if block_time is not None else 0.5,
-                crossfade_time=crossfade_time if crossfade_time is not None else 0.04,
-                extra_time=extra_time if extra_time is not None else 1.0,
-                f0_up_key=f0_up_key,
-                infer_step=infer_step,
-                t_start=t_start,
-                sampling_method=sampling_method,
-            )
-            sample_rate = voice.target_sample_rate
-        elif engine == "seedvc":
+        if engine == "seedvc":
             try:
                 reference_audio_path = build_combined_reference(
                     pth_path if isinstance(pth_path, list) else [pth_path]
@@ -780,7 +759,7 @@ class AudioPipeline:
                 # rate everything downstream (gate/converter/effects)
                 # expects. librosa.resample can be off by a sample or two
                 # from a chunk's "ideal" length due to rounding, and
-                # RVC/DDSP's converters expect a consistent block length, so
+                # RVC's converter expects a consistent block length, so
                 # pad/trim to the exact size instead of letting it drift.
                 target_len = round(len(mono) * processing_samplerate / device_samplerate)
                 mono = librosa.resample(mono, orig_sr=device_samplerate, target_sr=processing_samplerate).astype(np.float32)

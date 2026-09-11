@@ -153,7 +153,7 @@ export default function App() {
           setTestAudioFiles(msg.files);
           break;
         case "voice_loaded":
-          // pth_path is a single path for RVC/DDSP but an array for Seed-VC
+          // pth_path is a single path for RVC but an array for Seed-VC
           // (multi reference-clip support) -- normalize to one display
           // string here so render sites never need to know which engine
           // loaded it.
@@ -248,7 +248,6 @@ export default function App() {
       pth_path: model.pth_path,
       engine: model.engine,
       index_path: model.index_path,
-      config_path: model.config_path,
       f0_up_key: pitchKey,
     });
   }
@@ -439,15 +438,13 @@ export default function App() {
               <option key={m.pth_path} value={m.pth_path}>
                 {m.name}
                 {m.index_path ? " (+index)" : ""}
-                {m.engine === "ddsp" ? " [DDSP]" : ""}
               </option>
             ))}
           </select>
           <button onClick={() => client.send({ type: "list_voice_models" })}>Refresh</button>
         </div>
         <p className="hint">
-          Drop .pth (and optional same-named .index) files into <code>backend/models/</code> for RVC voices, or a
-          folder containing model.pt + config.yaml for DDSP-SVC voices, then Refresh.
+          Drop .pth (and optional same-named .index) files into <code>backend/models/</code>, then Refresh.
         </p>
         {voiceLoaded && <p className="hint ok-text">Loaded: {voiceLoaded}</p>}
         <label>

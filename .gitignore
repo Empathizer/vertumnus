@@ -28,7 +28,6 @@ frontend/src-tauri/target/
 # venv/pretrained-assets — set up locally per README, not part of this repo)
 # and personal recordings.
 rvc_training/
-ddsp_training/
 training_data/
 
 # seed-vc-realtime IS tracked (it's vendored source -- our own new files like

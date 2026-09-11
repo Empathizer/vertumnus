@@ -126,19 +126,19 @@ This app does not bundle any pretrained voices. You need:
    **There is no in-app training UI anymore** (it was removed — Seed-VC,
    below, replaced the need for it for most day-to-day use). To train a new
    RVC `.pth` from scratch, run the standalone `rvc_training/` tool directly
-   (see its own setup just below) or the standalone `ddsp_training/` tool
-   (see "DDSP-SVC training tool setup" further down) and copy the result
-   into `backend/models/` by hand — both are ordinary command-line tools,
-   just no longer wired into the app's UI. **Prefer RVC for training, not
-   DDSP-SVC** — DDSP-SVC's output quality had a real, confirmed ceiling in
-   testing (robotic/noisy at every tested `t_start`) and was only used
-   in-app while RVC training was broken on this machine's GPU; RVC real-time
-   *inference* (loading an existing `.pth` model, below) was never affected
-   by that and still works fine. RVC training on a Blackwell GPU (RTX 5060
-   Ti, sm_120) crashes during the discriminator's backward pass — a genuine
-   unfixed PyTorch/CUDA kernel bug, see `rvc_training_gpu_issue_summary.md`
-   and `rvc_gpu_fix_resume.md` — so train on CPU or a non-Blackwell GPU until
+   (see its own setup just below) and copy the result into `backend/models/`
+   by hand — it's an ordinary command-line tool, just no longer wired into
+   the app's UI. RVC training on a Blackwell GPU (RTX 5060 Ti, sm_120)
+   crashes during the discriminator's backward pass — a genuine unfixed
+   PyTorch/CUDA kernel bug, see `rvc_training_gpu_issue_summary.md` and
+   `rvc_gpu_fix_resume.md` — so train on CPU or a non-Blackwell GPU until
    that's resolved, or use Seed-VC instead (no training needed at all).
+
+   (DDSP-SVC training/inference support existed here previously as a
+   workaround for that RVC-training crash, but was removed entirely — its
+   output quality had a real, confirmed ceiling in testing, robotic/noisy at
+   every tuning setting tried, and Seed-VC now covers the "no training
+   needed" case it used to fill anyway.)
 
    The `rvc_training/` tool below is needed if you want to train your own
    RVC `.pth`, or already have (or are given) a pre-trained one. First time
@@ -166,206 +166,6 @@ This app does not bundle any pretrained voices. You need:
    replace the `channels=1` argument to `add_stream` with a separate
    `ostream.layout = "mono"` line after it — same fix either platform.
 
-### DDSP-SVC training tool setup
-
-This is what actually trains new voices in this app (see above). Separate
-venv, own dependency set, deliberately isolated from the real-time inference
-backend's venv — same pattern as `rvc_training/`.
-
-```
-git clone --branch 6.3 --depth 1 https://github.com/yxlllc/DDSP-SVC.git ddsp_training
-cd ddsp_training
-py -3.10 -m venv venv
-venv\Scripts\activate.bat
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu130
-pip install -r requirements.txt
-```
-
-The clone on this machine is pinned to commit `3635301` ("optimize") on
-branch `6.3` — `--depth 1` above gets you the tip of that branch, which may
-have moved on since; pin to that exact commit if you need a byte-identical
-checkout. torch was installed separately (not via `requirements.txt`, which
-doesn't pin it) from the `cu130` wheel index — confirmed working on this
-machine's Blackwell (RTX 5060 Ti, sm_120) GPU at `torch==2.11.0+cu130` /
-`torchaudio==2.11.0+cu130`. Unlike the main backend, this did **not** need
-the nightly-cu128 workaround — by the time of this setup, stable cu130
-wheels already supported sm_120. The exact `pip install` command run to get
-there isn't recoverable from shell history; the versions above are what's
-actually installed and known to work, so installing those pinned versions
-directly is the safer bet if the latest cu130 wheel behaves differently by
-the time you read this.
-
-Full dependency set actually installed in this venv (`pip freeze`), in case
-`requirements.txt` drifts from what was validated here:
-
-```
-absl-py==2.5.0
-annotated-doc==0.0.5
-anyio==4.14.2
-audioread==3.1.0
-certifi==2026.7.22
-cffi==2.1.1
-charset-normalizer==3.5.1
-click==8.4.2
-colorama==0.4.6
-contourpy==1.3.2
-cycler==0.12.1
-decorator==5.3.1
-einops==0.8.2
-exceptiongroup==1.3.1
-filelock==3.32.3
-fonttools==4.63.0
-FreeSimpleGUI==5.2.0.post1
-fsspec==2026.7.0
-grpcio==1.83.0
-h11==0.16.0
-hf-xet==1.6.0
-httpcore==1.0.9
-httpx==0.28.1
-huggingface_hub==1.28.0
-hyper-connections==0.4.11
-idna==3.19
-Jinja2==3.1.6
-joblib==1.5.3
-kiwisolver==1.5.0
-lazy-loader==0.5
-librosa==0.11.0
-llvmlite==0.49.0
-local-attention==1.11.2
-Markdown==3.10.3
-markdown-it-py==4.2.0
-MarkupSafe==3.0.3
-matplotlib==3.10.9
-mdurl==0.1.2
-mpmath==1.3.0
-msgpack==1.2.1
-networkx==3.4.2
-numba==0.67.0
-numpy==1.26.4
-packaging==26.3
-pillow==12.3.0
-platformdirs==4.11.3
-pooch==1.9.0
-praat-parselmouth==0.4.7
-protobuf==7.35.1
-pycparser==3.0
-Pygments==2.21.0
-pyparsing==3.3.2
-python-dateutil==2.9.0.post0
-pyworld==0.3.5
-PyYAML==6.0.3
-regex==2026.7.19
-requests==2.34.2
-resampy==0.4.3
-rich==15.0.0
-safetensors==0.8.0
-scikit-learn==1.7.2
-scipy==1.15.3
-shellingham==1.5.4
-six==1.17.0
-sounddevice==0.5.6
-soundfile==0.14.0
-soxr==1.1.0
-sympy==1.14.0
-tensorboard==2.21.0
-tensorboard-data-server==0.7.2
-threadpoolctl==3.6.0
-tokenizers==0.22.2
-torch==2.11.0+cu130
-torch-einops-utils==0.1.20
-torchaudio==2.11.0+cu130
-torchcrepe==0.0.24
-torchfcpe==0.0.4
-tqdm==4.70.0
-transformers==5.15.1
-typer==0.27.1
-typing_extensions==4.16.0
-urllib3==2.7.0
-Werkzeug==3.1.8
-```
-
-Then download the three pretrained checkpoints (URLs per `ddsp_training`'s
-own upstream README, section "2. Configuring the pretrained model" —
-verified these match what's actually on disk here, both by directory layout
-and, for RMVPE, by the checkpoint's file timestamp matching the release tag
-below):
-
-1. **ContentVec** feature encoder — download
-   https://huggingface.co/lengyue233/content-vec-best/resolve/main/pytorch_model.bin
-   and place it at `ddsp_training/pretrain/contentvec/pytorch_model.bin`
-   (~361 MB).
-2. **NSF-HiFiGAN** vocoder — download and unzip
-   https://github.com/openvpi/vocoders/releases/download/pc-nsf-hifigan-44.1k-hop512-128bin-2025.02/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.zip,
-   then place the checkpoint at `ddsp_training/pretrain/nsf_hifigan/model`
-   (~54 MB) and its `config.json` alongside it at
-   `ddsp_training/pretrain/nsf_hifigan/config.json`.
-3. **RMVPE** pitch extractor — download and unzip
-   https://github.com/yxlllc/RMVPE/releases/download/230917/rmvpe.zip into
-   `ddsp_training/pretrain/`, producing
-   `ddsp_training/pretrain/rmvpe/model.pt` (~351 MB).
-
-`backend/training.py`'s `_check_prereqs()` checks for exactly these three
-files before allowing training to start, and the in-app error message
-("Missing ddsp_training/pretrain/...") points at whichever is absent.
-
-**Local patch needed** — `ddsp_training/logger/utils.py`'s `DotDict class`
-had its `__getattr__` changed from the upstream version:
-
-```python
-# Upstream (breaks on Windows):
-class DotDict(dict):
-    def __getattr__(*args):
-        val = dict.get(*args)
-        return DotDict(val) if type(val) is dict else val
-    __setattr__ = dict.__setitem__
-    __delattr__ = dict.__delitem__
-
-# Patched to:
-class DotDict(dict):
-    def __getattr__(self, key):
-        try:
-            val = self[key]
-        except KeyError:
-            raise AttributeError(key)
-        return DotDict(val) if type(val) is dict else val
-    __setattr__ = dict.__setitem__
-    __delattr__ = dict.__delitem__
-```
-
-Upstream's version returns `None` for a missing key instead of raising
-`AttributeError`. That breaks `pickle`/`copy.deepcopy`, which probe for
-optional dunder methods (like `__getstate__`) via `getattr()` and expect an
-`AttributeError` when absent — getting `None` back instead makes pickle try
-to call it (`None()`), which crashes `ProcessPoolExecutor` on Windows
-(`spawn` needs to pickle the config object to send to worker processes).
-This is a training-time-only patch to a vendored file (not
-`pip`-installed), so it doesn't survive a fresh clone — reapply it if you
-re-clone `ddsp_training/` from scratch on Windows.
-
-No other local source changes were found (`git status`/`git diff` inside
-`ddsp_training/` show only this file plus an untracked
-`pretrain/rmvpe/model.pt` and a deleted `pretrain/rmvpe/.gitignore`
-placeholder — both expected once the checkpoint above is in place, not
-patches).
-
-**Additional patches needed on a CPU-only machine (macOS, or any Windows/Linux
-box without CUDA)** — confirmed by setting this up fresh on a Mac:
-
-- `setuptools<81` in `ddsp_training/venv` — same `pkg_resources` removal issue
-  as `rvc_training/`'s (`pip install "setuptools<81"`).
-- `encoder/rmvpe/inference.py`'s `torch.load(model_path)` and
-  `ddsp/vocoder.py`'s three `torch.load(path)` calls (ContentVec/HuBERT
-  loaders) all need `map_location=torch.device("cpu")` added. The pretrained
-  checkpoints were saved on a CUDA device; loading them on a CPU-only machine
-  without `map_location` raises `RuntimeError: Attempting to deserialize
-  object on a CUDA device but torch.cuda.is_available() is False`. Safe on
-  every platform (including Windows) since all four call sites immediately
-  `.to(device)` the model afterward anyway — this was never exercised on
-  Windows only because a real CUDA device was always present there.
-- Install `torch`/`torchaudio` **without** the `cu130`/`cu128` index on a
-  CPU-only machine (plain `pip install torch torchaudio`) — same as the main
-  backend's `setup.sh`.
-
 Do not use models trained to clone a specific named real person without
 their consent/license — that's out of scope for this app.
 
@@ -377,15 +177,14 @@ An alternative engine: clone any voice instantly from one or more short
 with real-time engineering fixes over the original archived `Plachtaa/
 seed-vc`), vendored directly into this repo at `seed-vc-realtime/` — its
 source is tracked in git, but its `venv/` and downloaded model checkpoints
-are not (same reasoning as `rvc_training/`/`ddsp_training/`: too large,
-regenerate locally).
+are not (same reasoning as `rvc_training/`: too large, regenerate locally).
 
 It runs as a **separate subprocess with its own venv** (own pinned
 torch/transformers/funasr/modelscope — these would conflict with the main
-backend's RVC/DDSP dependencies), talked to over stdin/stdout by
+backend's RVC dependencies), talked to over stdin/stdout by
 `backend/seedvc_engine/engine.py`. `AudioPipeline` still owns every actual
-audio device (mic, virtual mic, monitor) exactly as it does for RVC/DDSP —
-the subprocess only does the model math for each audio block.
+audio device (mic, virtual mic, monitor) exactly as it does for RVC — the
+subprocess only does the model math for each audio block.
 
 One-time setup:
 
@@ -400,7 +199,7 @@ REM
 REM CONFIRMED on the RTX 5060 Ti (Blackwell, sm_120): torch==2.4.0 has NO
 REM cu128 wheel at all (that GPU generation postdates it) -- torch==2.11.0
 REM does, and a test matmul succeeds with it; the STABLE cu128 line was
-REM enough here, unlike the main RVC/DDSP backend which needed the nightly
+REM enough here, unlike the main RVC backend which needed the nightly
 REM line for the same GPU. Use --index-url, NOT --extra-index-url --
 REM --extra-index-url lets pip silently fall back to PyPI's own default
 REM CPU-only torch build instead of erroring, which is exactly what happened
