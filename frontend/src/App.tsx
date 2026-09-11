@@ -77,12 +77,17 @@ export default function App() {
   const [outputDevice, setOutputDevice] = useState<number | "">("");
   const [monitorDevice, setMonitorDevice] = useState<number | "">("");
   const [monitorEnabled, setMonitorEnabled] = useState(false);
+  const [aecReferenceDevice, setAecReferenceDevice] = useState<number | "">("");
+  const [aecEnabled, setAecEnabled] = useState(false);
   const [muted, setMuted] = useState(false);
   const [running, setRunning] = useState(false);
 
   const [voiceModels, setVoiceModels] = useState<VoiceModelInfo[]>([]);
   const [selectedVoice, setSelectedVoice] = useState<string>("");
   const [seedvcReferenceFiles, setSeedvcReferenceFiles] = useState<string[]>([]);
+  const [seedvcVoices, setSeedvcVoices] = useState<string[]>([]);
+  const [selectedSeedvcVoice, setSelectedSeedvcVoice] = useState<string>("");
+  const [seedvcSaveName, setSeedvcSaveName] = useState("");
   const [pitchKey, setPitchKey] = useState(0);
   const [voiceLoaded, setVoiceLoaded] = useState<string | null>(null);
 
@@ -97,11 +102,52 @@ export default function App() {
   const [selectedTestFile, setSelectedTestFile] = useState<string>("");
   const [usingFileInput, setUsingFileInput] = useState(false);
 
+  // Tracks whichever single button/action is currently waiting on a backend
+  // round-trip, so that button (and only that one) can show "Starting..."
+  // etc. and disable itself instead of giving no feedback at all while the
+  // click is being processed. Per-item buttons (Delete on a specific saved
+  // voice, Load on a specific preset) use a "key:itemName" composite so two
+  // different items' buttons don't show each other's pending state.
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
+
   const effectsDebounce = useRef<number | null>(null);
+
+  // Any response that answers SOME user-triggered action clears whichever
+  // one is currently pending. Only one click-driven round-trip is realistic
+  // at a time in this UI, so this doesn't need to track which response
+  // matches which specific request -- worst case on an unlucky overlap is a
+  // spinner clearing a moment early, never a stuck one.
+  const CLEARS_PENDING = useMemo(
+    () =>
+      new Set([
+        "status",
+        "voice_loaded",
+        "voice_unloaded",
+        "devices",
+        "voice_models",
+        "seedvc_voices",
+        "presets",
+        "preset_loaded",
+        "test_audio_files",
+        "error",
+      ]),
+    []
+  );
+
+  // Safety net: if a response is ever missed (e.g. the backend restarts
+  // mid-action), don't leave a button permanently stuck saying
+  // "Starting..."/disabled forever -- 30s comfortably covers even Seed-VC's
+  // worst-case ~18s subprocess-restart-on-Start latency.
+  useEffect(() => {
+    if (pendingAction === null) return;
+    const t = window.setTimeout(() => setPendingAction(null), 30000);
+    return () => window.clearTimeout(t);
+  }, [pendingAction]);
 
   useEffect(() => {
     client.connect();
     const unsubscribe = client.onMessage((msg) => {
+      if (CLEARS_PENDING.has(msg.type)) setPendingAction(null);
       switch (msg.type) {
         case "hello":
           setConnected(true);
@@ -110,6 +156,7 @@ export default function App() {
           client.send({ type: "list_voice_models" });
           client.send({ type: "list_presets" });
           client.send({ type: "list_test_audio" });
+          client.send({ type: "list_seedvc_voices" });
           break;
         case "devices": {
           setInputDevices(msg.input);
@@ -133,6 +180,9 @@ export default function App() {
           break;
         case "presets":
           setPresets(msg.names);
+          break;
+        case "seedvc_voices":
+          setSeedvcVoices(msg.names);
           break;
         case "preset_loaded":
           if (msg.data.effects) setEffects((e) => ({ ...e, ...msg.data.effects }));
@@ -189,6 +239,7 @@ export default function App() {
 
   function handleStart() {
     if (inputDevice === "" || outputDevice === "") return;
+    setPendingAction("start");
     // Device indices from PortAudio have been observed to shift between the
     // moment this dropdown's list was fetched and the moment Start is
     // clicked (confirmed on a machine where Bluetooth/virtual-audio devices
@@ -204,10 +255,12 @@ export default function App() {
       output_device: outputDevice,
       output_device_name: outputName,
       monitor_device: monitorEnabled && monitorDevice !== "" ? monitorDevice : null,
+      aec_reference_device: aecEnabled && aecReferenceDevice !== "" ? aecReferenceDevice : null,
     });
   }
 
   function handleStop() {
+    setPendingAction("stop");
     client.send({ type: "stop" });
   }
 
@@ -223,6 +276,7 @@ export default function App() {
 
   function handleStartFromFile() {
     if (selectedTestFile === "" || outputDevice === "") return;
+    setPendingAction("startFromFile");
     client.send({
       type: "start_from_file",
       file_path: selectedTestFile,
@@ -238,11 +292,13 @@ export default function App() {
       // "No voice (DSP passthrough only)" — must actually tell the backend
       // to unload, otherwise a previously-loaded model keeps running even
       // though the UI shows nothing selected.
+      setPendingAction("loadVoice");
       client.send({ type: "unload_voice" });
       return;
     }
     const model = voiceModels.find((m) => m.pth_path === pth);
     if (!model) return;
+    setPendingAction("loadVoice");
     client.send({
       type: "load_voice",
       pth_path: model.pth_path,
@@ -271,12 +327,41 @@ export default function App() {
   function handleLoadSeedVC() {
     if (seedvcReferenceFiles.length === 0) return;
     setSelectedVoice(""); // only one converter can be active -- clear the trained-model dropdown
+    setSelectedSeedvcVoice(""); // and the saved-voice dropdown, since this loads ad hoc files instead
+    setPendingAction("loadSeedVC");
     client.send({
       type: "load_voice",
       pth_path: seedvcReferenceFiles,
       engine: "seedvc",
       f0_up_key: pitchKey,
     });
+  }
+
+  function handleSaveSeedvcVoice() {
+    if (seedvcSaveName.trim() === "" || seedvcReferenceFiles.length === 0) return;
+    setPendingAction("saveSeedvcVoice");
+    client.send({ type: "save_seedvc_voice", name: seedvcSaveName.trim(), paths: seedvcReferenceFiles });
+    setSeedvcSaveName("");
+  }
+
+  function handleLoadSavedSeedvcVoice(name: string) {
+    setSelectedSeedvcVoice(name);
+    if (name === "") return;
+    setSelectedVoice(""); // only one converter can be active -- clear the trained-model dropdown
+    setSeedvcReferenceFiles([]); // and the ad hoc file picker, since this loads a saved voice instead
+    setPendingAction("loadSeedVC");
+    client.send({
+      type: "load_voice",
+      seedvc_voice_name: name,
+      engine: "seedvc",
+      f0_up_key: pitchKey,
+    });
+  }
+
+  function handleDeleteSeedvcVoice(name: string) {
+    setPendingAction(`deleteSeedvcVoice:${name}`);
+    client.send({ type: "delete_seedvc_voice", name });
+    if (selectedSeedvcVoice === name) setSelectedSeedvcVoice("");
   }
 
   function handlePitchChange(value: number) {
@@ -293,6 +378,15 @@ export default function App() {
     }
   }
 
+  function handleAecToggle(enabled: boolean) {
+    setAecEnabled(enabled);
+    if (enabled && aecReferenceDevice !== "") {
+      client.send({ type: "set_aec", enabled: true, device: aecReferenceDevice });
+    } else {
+      client.send({ type: "set_aec", enabled: false });
+    }
+  }
+
   function handleMuteToggle() {
     const next = !muted;
     setMuted(next);
@@ -301,11 +395,13 @@ export default function App() {
 
   function handleSavePreset() {
     if (!presetName.trim()) return;
+    setPendingAction("savePreset");
     client.send({ type: "save_preset", name: presetName.trim() });
     setPresetName("");
   }
 
   function handleLoadPreset(name: string) {
+    setPendingAction(`loadPreset:${name}`);
     client.send({ type: "load_preset", name });
   }
 
@@ -329,8 +425,14 @@ export default function App() {
       <section>
         <h2>Devices</h2>
         <div className="row">
-          <button onClick={() => client.send({ type: "list_devices" })}>
-            Refresh devices
+          <button
+            onClick={() => {
+              setPendingAction("refreshDevices");
+              client.send({ type: "list_devices" });
+            }}
+            disabled={pendingAction === "refreshDevices"}
+          >
+            {pendingAction === "refreshDevices" ? "Refreshing..." : "Refresh devices"}
           </button>
         </div>
         <p className="hint">
@@ -384,13 +486,46 @@ export default function App() {
           </select>
         </div>
         <div className="row">
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={aecEnabled}
+              onChange={(e) => handleAecToggle(e.target.checked)}
+            />
+            Echo cancellation
+          </label>
+          <select
+            value={aecReferenceDevice}
+            disabled={!aecEnabled}
+            onChange={(e) => setAecReferenceDevice(Number(e.target.value))}
+          >
+            <option value="">Select the reference device...</option>
+            {outputDevices.map((d) => (
+              <option key={d.index} value={d.index}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <p className="hint">
+          If the other person hears their own voice echoed back (even with headphones on), turn this on. On
+          Windows, pick whatever device you actually listen to the call through (real headphones/speakers,
+          not the virtual mic) — it's captured directly, no extra setup. On macOS/Linux, route the call app's
+          own output to a loopback-capable virtual device instead (e.g. BlackHole — set up a Multi-Output
+          Device in Audio MIDI Setup so you still actually hear it too) and select that virtual device here.
+          Either way, it cancels any leaked-back copy of the call from your mic before conversion.
+        </p>
+        <div className="row">
           {!running ? (
-            <button onClick={handleStart} disabled={inputDevice === "" || outputDevice === ""}>
-              Start
+            <button
+              onClick={handleStart}
+              disabled={inputDevice === "" || outputDevice === "" || pendingAction === "start"}
+            >
+              {pendingAction === "start" ? "Starting..." : "Start"}
             </button>
           ) : (
-            <button onClick={handleStop} className="danger">
-              Stop
+            <button onClick={handleStop} className="danger" disabled={pendingAction === "stop"}>
+              {pendingAction === "stop" ? "Stopping..." : "Stop"}
             </button>
           )}
           <button onClick={handleMuteToggle} className={muted ? "danger" : ""}>
@@ -414,12 +549,25 @@ export default function App() {
             ))}
           </select>
           <button onClick={handleBrowseFile}>Browse...</button>
-          <button onClick={() => client.send({ type: "list_test_audio" })}>Refresh</button>
+          <button
+            onClick={() => {
+              setPendingAction("refreshTestAudio");
+              client.send({ type: "list_test_audio" });
+            }}
+            disabled={pendingAction === "refreshTestAudio"}
+          >
+            {pendingAction === "refreshTestAudio" ? "Refreshing..." : "Refresh"}
+          </button>
           <button
             onClick={handleStartFromFile}
-            disabled={selectedTestFile === "" || outputDevice === "" || (running && !usingFileInput)}
+            disabled={
+              selectedTestFile === "" ||
+              outputDevice === "" ||
+              (running && !usingFileInput) ||
+              pendingAction === "startFromFile"
+            }
           >
-            Start from file
+            {pendingAction === "startFromFile" ? "Starting..." : "Start from file"}
           </button>
         </div>
         <p className="hint">
@@ -432,7 +580,11 @@ export default function App() {
       <section>
         <h2>Voice model</h2>
         <div className="row">
-          <select value={selectedVoice} onChange={(e) => handleLoadVoice(e.target.value)}>
+          <select
+            value={selectedVoice}
+            onChange={(e) => handleLoadVoice(e.target.value)}
+            disabled={pendingAction === "loadVoice"}
+          >
             <option value="">No voice (DSP passthrough only)</option>
             {voiceModels.map((m) => (
               <option key={m.pth_path} value={m.pth_path}>
@@ -441,11 +593,20 @@ export default function App() {
               </option>
             ))}
           </select>
-          <button onClick={() => client.send({ type: "list_voice_models" })}>Refresh</button>
+          <button
+            onClick={() => {
+              setPendingAction("refreshVoiceModels");
+              client.send({ type: "list_voice_models" });
+            }}
+            disabled={pendingAction === "refreshVoiceModels"}
+          >
+            {pendingAction === "refreshVoiceModels" ? "Refreshing..." : "Refresh"}
+          </button>
         </div>
         <p className="hint">
           Drop .pth (and optional same-named .index) files into <code>backend/models/</code>, then Refresh.
         </p>
+        {pendingAction === "loadVoice" && <p className="hint">Loading...</p>}
         {voiceLoaded && <p className="hint ok-text">Loaded: {voiceLoaded}</p>}
         <label>
           Pitch key ({pitchKey > 0 ? "+" : ""}
@@ -483,8 +644,29 @@ export default function App() {
           </ul>
         )}
         <div className="row">
-          <button onClick={handleLoadSeedVC} disabled={seedvcReferenceFiles.length === 0}>
-            Load
+          <button
+            onClick={handleLoadSeedVC}
+            disabled={seedvcReferenceFiles.length === 0 || pendingAction === "loadSeedVC"}
+          >
+            {pendingAction === "loadSeedVC" ? "Loading..." : "Load"}
+          </button>
+        </div>
+        <div className="row">
+          <input
+            type="text"
+            placeholder="Name this voice to save it..."
+            value={seedvcSaveName}
+            onChange={(e) => setSeedvcSaveName(e.target.value)}
+          />
+          <button
+            onClick={handleSaveSeedvcVoice}
+            disabled={
+              seedvcSaveName.trim() === "" ||
+              seedvcReferenceFiles.length === 0 ||
+              pendingAction === "saveSeedvcVoice"
+            }
+          >
+            {pendingAction === "saveSeedvcVoice" ? "Saving..." : "Save"}
           </button>
         </div>
         <p className="hint">
@@ -493,6 +675,47 @@ export default function App() {
           rights to the voice (your own recording, or one you're licensed to use). Quality/pacing tradeoff is
           real-time capable but slower on this Mac (CPU/MPS) than on a dedicated NVIDIA GPU.
         </p>
+
+        <h3>Saved voices</h3>
+        <div className="row">
+          <select
+            value={selectedSeedvcVoice}
+            onChange={(e) => handleLoadSavedSeedvcVoice(e.target.value)}
+            disabled={pendingAction === "loadSeedVC"}
+          >
+            <option value="">Select a saved voice...</option>
+            {seedvcVoices.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={() => {
+              setPendingAction("refreshSeedvcVoices");
+              client.send({ type: "list_seedvc_voices" });
+            }}
+            disabled={pendingAction === "refreshSeedvcVoices"}
+          >
+            {pendingAction === "refreshSeedvcVoices" ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        {seedvcVoices.length > 0 && (
+          <ul className="training-file-list">
+            {seedvcVoices.map((name) => (
+              <li key={name}>
+                {name}
+                <button
+                  className="small"
+                  onClick={() => handleDeleteSeedvcVoice(name)}
+                  disabled={pendingAction === `deleteSeedvcVoice:${name}`}
+                >
+                  {pendingAction === `deleteSeedvcVoice:${name}` ? "Deleting..." : "Delete"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <section>
@@ -591,12 +814,18 @@ export default function App() {
             value={presetName}
             onChange={(e) => setPresetName(e.target.value)}
           />
-          <button onClick={handleSavePreset}>Save</button>
+          <button onClick={handleSavePreset} disabled={!presetName.trim() || pendingAction === "savePreset"}>
+            {pendingAction === "savePreset" ? "Saving..." : "Save"}
+          </button>
         </div>
         <div className="row wrap">
           {presets.map((name) => (
-            <button key={name} onClick={() => handleLoadPreset(name)}>
-              {name}
+            <button
+              key={name}
+              onClick={() => handleLoadPreset(name)}
+              disabled={pendingAction === `loadPreset:${name}`}
+            >
+              {pendingAction === `loadPreset:${name}` ? "Loading..." : name}
             </button>
           ))}
         </div>

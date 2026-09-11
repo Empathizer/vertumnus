@@ -13,6 +13,9 @@ backend/models/*/
 # User presets (personal, local)
 backend/presets/*.json
 
+# Named Seed-VC zero-shot reference voices (personal recordings)
+backend/seedvc_voices/*.wav
+
 # Personal test recordings
 backend/test_audio/*.wav
 

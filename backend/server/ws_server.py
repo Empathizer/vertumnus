@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import websockets
 
 import presets as presets_module
+import seedvc_voices as seedvc_voices_module
 import test_audio_files
 import training as training_module
 import voice_models
@@ -129,6 +130,10 @@ def presets_payload() -> dict:
     return {"type": "presets", "names": presets_module.list_presets()}
 
 
+def seedvc_voices_payload() -> dict:
+    return {"type": "seedvc_voices", "names": seedvc_voices_module.list_seedvc_voices()}
+
+
 def test_audio_payload() -> dict:
     return {"type": "test_audio_files", "files": test_audio_files.list_test_audio_files()}
 
@@ -155,6 +160,9 @@ async def handle_message(ws, raw: str) -> None:
         elif msg_type == "list_presets":
             await ws.send(json.dumps(presets_payload()))
 
+        elif msg_type == "list_seedvc_voices":
+            await ws.send(json.dumps(seedvc_voices_payload()))
+
         elif msg_type == "start":
             input_device = msg["input_device"]
             output_device = msg["output_device"]
@@ -163,6 +171,7 @@ async def handle_message(ws, raw: str) -> None:
                 input_device, output_device, monitor_device,
                 input_device_name=msg.get("input_device_name"),
                 output_device_name=msg.get("output_device_name"),
+                aec_reference_device=msg.get("aec_reference_device"),
             )
             await broadcast({"type": "status", "running": True})
 
@@ -201,8 +210,17 @@ async def handle_message(ws, raw: str) -> None:
             training_manager.cancel()
 
         elif msg_type == "load_voice":
+            # A saved Seed-VC voice is loaded by name (seedvc_voice_name) so
+            # the frontend never needs to know/round-trip its on-disk path --
+            # resolved here to the same kind of path an ad hoc pth_path list
+            # would carry, so pipeline.load_voice() doesn't need to know the
+            # difference.
+            if msg.get("seedvc_voice_name"):
+                pth_path = [seedvc_voices_module.get_seedvc_voice_path(msg["seedvc_voice_name"])]
+            else:
+                pth_path = msg["pth_path"]
             pipeline.load_voice(
-                pth_path=msg["pth_path"],
+                pth_path=pth_path,
                 engine=msg.get("engine", "rvc"),
                 index_path=msg.get("index_path"),
                 index_rate=msg.get("index_rate", 0.75),
@@ -216,7 +234,7 @@ async def handle_message(ws, raw: str) -> None:
                 # its comment there.
                 infer_step=msg.get("infer_step", 100),
             )
-            await broadcast({"type": "voice_loaded", "pth_path": msg["pth_path"]})
+            await broadcast({"type": "voice_loaded", "pth_path": pth_path})
 
         elif msg_type == "unload_voice":
             pipeline.unload_voice()
@@ -234,6 +252,12 @@ async def handle_message(ws, raw: str) -> None:
                 pipeline.enable_monitor(msg["device"])
             else:
                 pipeline.disable_monitor()
+
+        elif msg_type == "set_aec":
+            if msg.get("enabled"):
+                pipeline.enable_aec(msg["device"])
+            else:
+                pipeline.disable_aec()
 
         elif msg_type == "set_mute":
             pipeline.muted = bool(msg.get("muted", False))
@@ -256,6 +280,14 @@ async def handle_message(ws, raw: str) -> None:
         elif msg_type == "delete_preset":
             presets_module.delete_preset(msg["name"])
             await ws.send(json.dumps(presets_payload()))
+
+        elif msg_type == "save_seedvc_voice":
+            seedvc_voices_module.save_seedvc_voice(msg["name"], msg["paths"])
+            await broadcast(seedvc_voices_payload())
+
+        elif msg_type == "delete_seedvc_voice":
+            seedvc_voices_module.delete_seedvc_voice(msg["name"])
+            await broadcast(seedvc_voices_payload())
 
         else:
             await ws.send(json.dumps(error_payload("unknown", f"Unknown message type: {msg_type}")))

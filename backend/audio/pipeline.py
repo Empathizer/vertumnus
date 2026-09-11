@@ -26,7 +26,9 @@ import sounddevice as sd
 import torch
 
 from audio import devices as devices_module
+from audio.aec import EchoCanceller
 from audio.dsp_chain import EffectChain, MicNoiseGate
+from audio import reference_capture
 from audio import system_default_mic
 from rvc.engine import HubertNotFoundError, RVCVoice
 from rvc.loader import ModelLoadError
@@ -173,6 +175,27 @@ class AudioPipeline:
         self.on_file_finished = None  # optional callback, set by the server layer
         self.on_converter_error = None  # optional callback, set by the server layer
         self.using_file_input = False
+
+        # Echo cancellation (see audio/aec.py + audio/reference_capture.py):
+        # removes leaked far-end (call) audio from the mic before it reaches
+        # the noise gate/converter -- Vertumnus's own added conversion delay
+        # is enough to break a call app's built-in echo canceller, so a leak
+        # small enough that the call app would normally cancel silently on
+        # its own instead reaches the remote party audibly. Off by default;
+        # requires a Windows WASAPI loopback-capable reference device.
+        self.aec_enabled = False
+        self.aec_reference_device: int | None = None
+        self._aec: EchoCanceller | None = None
+        self._reference_stream: sd.InputStream | None = None
+        self._reference_resampler: OutputResampleBuffer | None = None
+        # Raw (native-samplerate, not-yet-resampled) reference audio queued
+        # by the audio callback -- mirrors _in_queue/_input_callback's own
+        # split exactly, and for the same reason: OutputResampleBuffer.push()
+        # calls librosa.resample(), which crashes (confirmed: SIGBUS) when
+        # called from inside a real-time CoreAudio callback thread -- it must
+        # only ever run on the worker thread, same as the mic path already
+        # does. The callback itself must stay allocation/computation-light.
+        self._reference_queue: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
 
     def _resolve_device_index(self, device: int, expected_name: str | None, want_input: bool) -> int:
         """PortAudio device indices have been observed to shift between when
@@ -455,7 +478,10 @@ class AudioPipeline:
         self.effect_chain = EffectChain(sample_rate=sample_rate)
 
         if was_running:
-            self.start(self._last_input_device, self._last_output_device, self._last_monitor_device)
+            self.start(
+                self._last_input_device, self._last_output_device, self._last_monitor_device,
+                aec_reference_device=self._last_aec_reference_device,
+            )
 
     def unload_voice(self) -> None:
         was_running = self._running.is_set()
@@ -467,7 +493,10 @@ class AudioPipeline:
         self.converter = None
         if was_running:
             self.effect_chain = EffectChain(sample_rate=DEFAULT_SAMPLE_RATE)
-            self.start(self._last_input_device, self._last_output_device, self._last_monitor_device)
+            self.start(
+                self._last_input_device, self._last_output_device, self._last_monitor_device,
+                aec_reference_device=self._last_aec_reference_device,
+            )
 
     def set_voice_pitch(self, f0_up_key: int) -> None:
         if self.converter is not None:
@@ -493,6 +522,7 @@ class AudioPipeline:
     def start(
         self, input_device: int, output_device: int, monitor_device: int | None = None,
         input_device_name: str | None = None, output_device_name: str | None = None,
+        aec_reference_device: int | None = None,
     ) -> None:
         if self._running.is_set():
             # Never open a second set of streams on top of a running one —
@@ -503,6 +533,7 @@ class AudioPipeline:
         self._last_input_device = input_device
         self._last_output_device = output_device
         self._last_monitor_device = monitor_device
+        self._last_aec_reference_device = aec_reference_device
 
         # See SeedVCRealtimeConverter.restart()'s docstring: the underlying
         # engine's voice-activity gate is stateful across however many
@@ -538,6 +569,11 @@ class AudioPipeline:
 
         if monitor_device is not None:
             self.enable_monitor(monitor_device, samplerate, blocksize)
+
+        if aec_reference_device is not None:
+            self.enable_aec(aec_reference_device, samplerate)
+        else:
+            self.disable_aec()
 
         # A fresh Event per session, captured by the worker thread as an
         # argument (not read dynamically via self._running) — see
@@ -702,6 +738,51 @@ class AudioPipeline:
             self._monitor_stream = None
             self._monitor_resampler = None
 
+    def _reference_callback(self, indata, frames, time_info, status):
+        mono = indata.mean(axis=1) if indata.shape[1] > 1 else indata[:, 0]
+        self._push_nonblocking(self._reference_queue, mono.copy())
+
+    def enable_aec(self, reference_device: int, samplerate: int | None = None) -> None:
+        """reference_device is, on Windows, the real output device the user
+        actually listens to the call through (their real headphones/
+        speakers, i.e. the same device they'd pick for Monitor); on macOS/
+        Linux, a loopback-capable virtual device (e.g. BlackHole) that the
+        call app's own output has been routed through instead -- see
+        audio/reference_capture.py's module docstring for the platform
+        difference, and audio/aec.py's for why this exists at all."""
+        samplerate = samplerate or (self.converter.target_sample_rate if self.converter else DEFAULT_SAMPLE_RATE)
+        self.disable_aec()
+        try:
+            stream, ref_samplerate, _channels = reference_capture.open_loopback_stream(
+                reference_device, callback=self._reference_callback
+            )
+        except Exception as e:
+            raise PipelineError("device_not_found", f"Failed to open AEC reference device: {e}") from e
+        self._reference_stream = stream
+        self._reference_resampler = OutputResampleBuffer(in_sr=ref_samplerate, out_sr=samplerate)
+        self._aec = EchoCanceller(sample_rate=samplerate)
+        try:
+            self._start_stream_with_retry(self._reference_stream, "AEC reference")
+        except PipelineError:
+            self.disable_aec()
+            raise
+        self.aec_enabled = True
+        self.aec_reference_device = reference_device
+
+    def disable_aec(self) -> None:
+        if self._reference_stream is not None:
+            self._reference_stream.stop()
+            self._reference_stream.close()
+            self._reference_stream = None
+        self._reference_resampler = None
+        self._aec = None
+        self.aec_enabled = False
+        while True:
+            try:
+                self._reference_queue.get_nowait()
+            except queue.Empty:
+                break
+
     def stop(self) -> None:
         # Only live mic sessions (start(), which opens _input_stream) switch
         # the system default recording device in the first place —
@@ -733,6 +814,7 @@ class AudioPipeline:
         self._out_resampler = None
         self.using_file_input = False
         self.disable_monitor()
+        self.disable_aec()
 
         if was_live_mic:
             system_default_mic.restore()
@@ -789,6 +871,20 @@ class AudioPipeline:
                     mono = np.pad(mono, (0, target_len - len(mono)))
                 else:
                     mono = mono[:target_len]
+
+            if self._aec is not None and self._reference_resampler is not None:
+                # See audio/aec.py's module docstring for why this exists.
+                # Resampling (inside push()) happens here, on this regular
+                # worker thread -- never inside _reference_callback itself,
+                # which must stay real-time-safe (see _reference_queue's
+                # docstring in __init__ for why that split is required).
+                while True:
+                    try:
+                        self._reference_resampler.push(self._reference_queue.get_nowait())
+                    except queue.Empty:
+                        break
+                far_chunk, _had_enough = self._reference_resampler.pop(len(mono))
+                mono, _is_cancelled = self._aec.process(mono, far_chunk)
 
             t0 = time.perf_counter()
             try:

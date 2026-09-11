@@ -45,6 +45,7 @@ export type BackendMessage =
   | { type: "devices"; input: DeviceInfo[]; output: DeviceInfo[]; suggested_virtual_mic: number | null }
   | { type: "voice_models"; models: VoiceModelInfo[] }
   | { type: "presets"; names: string[] }
+  | { type: "seedvc_voices"; names: string[] }
   | { type: "test_audio_files"; files: string[] }
   | { type: "preset_loaded"; name: string; data: { effects?: Partial<EffectParams>; voice_pth?: string; f0_up_key?: number } }
   | { type: "status"; running: boolean; file_input?: boolean }
