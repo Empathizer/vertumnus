@@ -504,6 +504,20 @@ class AudioPipeline:
         self._last_output_device = output_device
         self._last_monitor_device = monitor_device
 
+        # See SeedVCRealtimeConverter.restart()'s docstring: the underlying
+        # engine's voice-activity gate is stateful across however many
+        # Start/Stop cycles happen without a fresh Load, and a Stop -> Start
+        # gap can leave it never re-detecting speech again -- confirmed in
+        # the field as "same mic setup, Start looks running, but the
+        # converted voice never reaches the other person" on a second Start.
+        # A fresh subprocess on every explicit Start guarantees this can't
+        # carry over, at the cost of a few seconds' reload latency per Start.
+        if isinstance(self.converter, SeedVCRealtimeConverter):
+            try:
+                self.converter.begin_session()
+            except SeedVCEngineError as e:
+                raise PipelineError("model_not_found", str(e)) from e
+
         samplerate = self.converter.target_sample_rate if self.converter else DEFAULT_SAMPLE_RATE
         blocksize = self.converter.block_frame if self.converter else DEFAULT_BLOCKSIZE
 
@@ -573,6 +587,14 @@ class AudioPipeline:
         self.using_file_input = True
         self._last_output_device = output_device
         self._last_monitor_device = monitor_device
+
+        # See start()'s matching comment / SeedVCRealtimeConverter.restart()'s
+        # docstring.
+        if isinstance(self.converter, SeedVCRealtimeConverter):
+            try:
+                self.converter.begin_session()
+            except SeedVCEngineError as e:
+                raise PipelineError("model_not_found", str(e)) from e
 
         samplerate = self.converter.target_sample_rate if self.converter else DEFAULT_SAMPLE_RATE
         blocksize = self.converter.block_frame if self.converter else DEFAULT_BLOCKSIZE

@@ -120,7 +120,7 @@ class SeedVCRealtimeConverter:
         self._block_time = block_time
         self._extra_time = extra_time
 
-        cmd = [
+        self._cmd = [
             str(SEEDVC_VENV_PYTHON), "vertumnus_ipc_server.py",
             "--reference-audio", reference_audio_path,
             "--diffusion-steps", str(diffusion_steps),
@@ -132,10 +132,18 @@ class SeedVCRealtimeConverter:
             "--inference-cfg-rate", str(inference_cfg_rate),
             "--max-prompt-length", str(max_prompt_length),
         ]
-        env = {**os.environ, "PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+        self._env = {**os.environ, "PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+        self._session_started = False
+        self._spawn()
+
+    def _spawn(self) -> None:
+        """(Re-)launches the subprocess from scratch. Split out of __init__ so
+        restart() can call it again later -- see restart()'s docstring for why
+        a fresh process (not just a fresh audio session) is needed on every
+        Start, not only on the very first one."""
         try:
             self._proc = subprocess.Popen(
-                cmd, cwd=str(SEEDVC_DIR), env=env,
+                self._cmd, cwd=str(SEEDVC_DIR), env=self._env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
         except OSError as e:
@@ -176,6 +184,50 @@ class SeedVCRealtimeConverter:
         # stall conversion.
         self._drain_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._drain_thread.start()
+
+    def restart(self) -> None:
+        """Kills and relaunches the subprocess with the same reference
+        clip/settings, discarding all of the underlying engine's internal
+        streaming state (VAD speech-detected flag, its pending/cache buffers,
+        the rolling input_wav/input_wav_res audio history, SOLA crossfade
+        buffer). AudioPipeline calls this on every explicit Start, not just
+        the first one after Load.
+
+        Why this is needed: the engine instance inside the subprocess lives
+        for as long as the subprocess does, and _process_block() (see
+        vertumnus_ipc_server.py) is called on it continuously across
+        however many Start/Stop cycles happen without a fresh Load --
+        Stop only closes this app's own audio streams, it was never wired to
+        reset anything inside the long-lived engine. Its voice-activity gate
+        is a stateful streaming detector (self.vad_speech_detected /
+        vad_pos_start in realtime_vc_engine.py's _process_block) that mutes
+        all output entirely until it positively detects a speech segment
+        start -- confirmed in practice to be sensitive to exactly this kind
+        of gap-then-resume pattern (a Stop leaves it fed zero audio for an
+        arbitrary length of time, then Start resumes with the VAD's
+        wall-clock-timed internal reset/degradation logic in a state a truly
+        fresh session would never be in), which reproduced as "audio device
+        setup is identical, Start looks running, but the converted voice
+        never reaches the other person" after a Stop -> Start -> talk cycle.
+        A full process restart is the only reset surface available without
+        modifying the vendored wire protocol -- there's no partial-reset
+        command in it -- so this accepts a few seconds of reload latency on
+        every Start in exchange for guaranteed-correct state.
+        """
+        self.close()
+        self._spawn()
+
+    def begin_session(self) -> None:
+        """Call this at the start of every audio session (every Start, not
+        just the first one after Load) instead of calling restart() directly
+        -- restarts the subprocess only if it has already handled a prior
+        session, since a freshly spawned subprocess (right after Load, before
+        any Start yet) is already in a clean state and doesn't need the
+        several-second reload cost restart() pays. See restart()'s docstring
+        for why a restart is needed at all on later sessions."""
+        if self._session_started:
+            self.restart()
+        self._session_started = True
 
     def _remember_stderr(self, line: str) -> None:
         with self._stderr_lock:
