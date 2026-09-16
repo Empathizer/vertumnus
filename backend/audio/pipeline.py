@@ -388,7 +388,8 @@ class AudioPipeline:
         block_time: float | None = None,
         crossfade_time: float | None = None,
         extra_time: float | None = None,
-        infer_step: int = 100,
+        infer_step: int | None = None,
+        inference_cfg_rate: float | None = None,
     ) -> None:
         # seedvc's subprocess manages its own device internally (see
         # seedvc_engine/engine.py) -- this backend process's torch_device is
@@ -456,10 +457,11 @@ class AudioPipeline:
                 default_block_time = 0.3 if self.torch_device.type == "cuda" else 1.5
                 self.converter = SeedVCRealtimeConverter(
                     reference_audio_path=reference_audio_path,
-                    diffusion_steps=infer_step if infer_step != 100 else 10,
+                    diffusion_steps=infer_step if infer_step is not None else 10,
                     block_time=block_time if block_time is not None else default_block_time,
                     crossfade_time=crossfade_time if crossfade_time is not None else 0.05,
                     extra_time=extra_time if extra_time is not None else 0.5,
+                    inference_cfg_rate=inference_cfg_rate if inference_cfg_rate is not None else 0.7,
                 )
             except (SeedVCNotFoundError, SeedVCEngineError) as e:
                 raise PipelineError("model_not_found", str(e)) from e

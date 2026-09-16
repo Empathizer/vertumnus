@@ -229,10 +229,10 @@ async def handle_message(ws, raw: str) -> None:
                 block_time=msg.get("block_time"),
                 crossfade_time=msg.get("crossfade_time"),
                 extra_time=msg.get("extra_time"),
-                # Seed-VC's own default diffusion_steps (10) is applied inside
-                # pipeline.py's seedvc branch when this is left at 100 -- see
-                # its comment there.
-                infer_step=msg.get("infer_step", 100),
+                # Seed-VC only. None here means "use the engine's own
+                # default" -- see pipeline.py's seedvc branch.
+                infer_step=msg.get("infer_step"),
+                inference_cfg_rate=msg.get("inference_cfg_rate"),
             )
             await broadcast({"type": "voice_loaded", "pth_path": pth_path})
 

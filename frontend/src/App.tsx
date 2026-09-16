@@ -88,6 +88,8 @@ export default function App() {
   const [seedvcVoices, setSeedvcVoices] = useState<string[]>([]);
   const [selectedSeedvcVoice, setSelectedSeedvcVoice] = useState<string>("");
   const [seedvcSaveName, setSeedvcSaveName] = useState("");
+  const [diffusionSteps, setDiffusionSteps] = useState(10);
+  const [inferenceCfgRate, setInferenceCfgRate] = useState(0.7);
   const [pitchKey, setPitchKey] = useState(0);
   const [voiceLoaded, setVoiceLoaded] = useState<string | null>(null);
 
@@ -334,6 +336,8 @@ export default function App() {
       pth_path: seedvcReferenceFiles,
       engine: "seedvc",
       f0_up_key: pitchKey,
+      infer_step: diffusionSteps,
+      inference_cfg_rate: inferenceCfgRate,
     });
   }
 
@@ -355,6 +359,8 @@ export default function App() {
       seedvc_voice_name: name,
       engine: "seedvc",
       f0_up_key: pitchKey,
+      infer_step: diffusionSteps,
+      inference_cfg_rate: inferenceCfgRate,
     });
   }
 
@@ -643,6 +649,37 @@ export default function App() {
             ))}
           </ul>
         )}
+        <SliderRow
+          label="Diffusion steps"
+          value={diffusionSteps}
+          min={4}
+          max={30}
+          step={1}
+          unit=""
+          decimals={0}
+          onChange={setDiffusionSteps}
+        />
+        <p className="hint">
+          More steps = closer match to the reference voice, at the cost of more processing time per
+          block (roughly linear -- doubling this roughly doubles Seed-VC's own inference time). Upstream
+          recommends 4-10 for real-time use; higher may still fit in real time on a fast GPU with headroom
+          to spare -- watch the Latency panel below after loading to confirm it stays comfortably under
+          your block time. Takes effect on next Load.
+        </p>
+        <SliderRow
+          label="Inference CFG rate"
+          value={inferenceCfgRate}
+          min={0}
+          max={1}
+          step={0.05}
+          unit=""
+          onChange={setInferenceCfgRate}
+        />
+        <p className="hint">
+          How strongly the model is pushed to match the reference voice's character -- lower is faster
+          (0 skips an entire extra pass per step, ~1.5x speed-up) but relies more on the reference voice's
+          natural pull alone rather than adding artificial reinforcement toward it. Takes effect on next Load.
+        </p>
         <div className="row">
           <button
             onClick={handleLoadSeedVC}
@@ -851,9 +888,11 @@ function SliderRow(props: {
   step: number;
   unit: string;
   log?: boolean;
+  decimals?: number;
   onChange: (v: number) => void;
 }) {
   const { label, value, min, max, step, unit, log, onChange } = props;
+  const decimals = props.decimals ?? 2;
 
   // Frequency parameters like Softness are perceived logarithmically (equal
   // ratios sound like equal steps, not equal Hz deltas) — a plain linear
@@ -872,7 +911,7 @@ function SliderRow(props: {
     return (
       <label className="slider-row">
         <span>
-          {label}: {value.toFixed(2)}
+          {label}: {value.toFixed(decimals)}
           {unit}
         </span>
         <input
@@ -890,7 +929,7 @@ function SliderRow(props: {
   return (
     <label className="slider-row">
       <span>
-        {label}: {value.toFixed(2)}
+        {label}: {value.toFixed(decimals)}
         {unit}
       </span>
       <input
