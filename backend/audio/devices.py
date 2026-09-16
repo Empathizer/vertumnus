@@ -1,7 +1,10 @@
 """Audio device enumeration helpers, built on sounddevice/PortAudio."""
+import logging
 from dataclasses import dataclass
 
 import sounddevice as sd
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -12,6 +15,31 @@ class DeviceInfo:
     max_output_channels: int
     default_samplerate: float
     host_api: str
+
+
+def rescan() -> None:
+    """PortAudio enumerates devices ONCE, when it first initializes (at
+    `import sounddevice`, or lazily on first use) -- it does NOT notice a
+    device connected/paired AFTER that, confirmed in the field: a Bluetooth
+    headset paired after the backend was already running never appeared in
+    the device list no matter how many times "Refresh devices" re-queried
+    it, since that just re-reads the same stale cached table. The
+    documented way to force a fresh scan is tearing down and
+    reinitializing PortAudio itself (Pa_Terminate + Pa_Initialize).
+
+    Callers MUST NOT call this while any stream is open -- terminating
+    PortAudio out from under a live sd.InputStream/OutputStream corrupts
+    or crashes it. See AudioPipeline.is_running; the server layer gates
+    this call on that before ever reaching here.
+    """
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception as e:
+        # Best-effort: worst case the device list is stale for this one
+        # request (the pre-existing behavior), not worth failing the
+        # whole "list devices" request over.
+        logger.warning("PortAudio rescan failed, falling back to cached device list: %s", e)
 
 
 def list_devices() -> list[DeviceInfo]:

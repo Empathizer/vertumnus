@@ -37,7 +37,7 @@ import seedvc_voices as seedvc_voices_module
 import test_audio_files
 import training as training_module
 import voice_models
-from audio.devices import list_input_devices, list_output_devices
+from audio.devices import list_input_devices, list_output_devices, rescan as rescan_devices
 from audio.pipeline import AudioPipeline, PipelineError, find_virtual_mic_device
 from gpu_device import select_torch_device
 
@@ -152,6 +152,15 @@ async def handle_message(ws, raw: str) -> None:
     msg_type = msg.get("type")
     try:
         if msg_type == "list_devices":
+            # PortAudio caches its device table from when it first
+            # initialized -- a Bluetooth headset paired/connected after the
+            # backend was already running never appears without forcing a
+            # rescan (see devices.rescan's docstring). Only safe to do while
+            # nothing is actually streaming; a live call keeps the
+            # possibly-stale cached list rather than risk tearing down
+            # PortAudio under its own open streams.
+            if not pipeline.is_running:
+                rescan_devices()
             await ws.send(json.dumps(devices_payload()))
 
         elif msg_type == "list_voice_models":

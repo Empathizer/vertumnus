@@ -249,7 +249,23 @@ Measured (not estimated) end-to-end latency:
 
 ## 4. Running
 
-Backend:
+**Windows one-click option:** once backend setup (`setup.bat`) and a
+`frontend` build/dev run have both succeeded at least once, double-click
+`Start Vertumnus.bat` in the project root (or a desktop shortcut to it) —
+it launches the backend with `pythonw.exe` (no console window) and then
+the built frontend `.exe`, in one step. It expects
+`backend/venv/Scripts/pythonw.exe` and
+`frontend/src-tauri/target/release/vertumnus.exe` to already exist (see
+[Building a Windows installer](#7-building-a-windows-installer)), and
+does not itself install or update anything — run `setup.bat` and
+`npm run tauri build` again first after pulling changes that touch either
+side. To make a desktop shortcut with the app's own icon: right-click
+`Start Vertumnus.bat` → **Send to → Desktop (create shortcut)**, then
+edit the shortcut's Properties → **Change Icon...** and point it at
+`frontend\src-tauri\target\release\vertumnus.exe`.
+
+Manual path (either platform, or Windows without a release build yet) —
+backend:
 
 ```
 cd backend
@@ -294,7 +310,34 @@ using the CLI scripts in `backend/`:
 5. Enable the **Monitor** toggle in Vertumnus if you want to hear yourself
    while talking (it does not affect what other apps hear).
 
-## 6. Building a Windows installer
+## 6. Echo cancellation (AEC)
+
+Vertumnus adds real processing delay before the converted audio ever
+reaches a call app — enough that an acoustic leak of the call's own
+remote-party audio (speakers/headphones bleeding faintly back into the
+mic) can land outside that call app's own echo canceller's adaptive
+window, so the other party hears an echo of their own voice that
+WhatsApp/Zoom/Discord would normally have cancelled by themselves. The
+**AEC reference device** dropdown in the UI fixes this: pick whatever
+output device the call is actually playing through, and Vertumnus
+captures that same audio as a reference and cancels it out of the mic
+signal upstream of voice conversion (`backend/audio/aec.py`, SpeexDSP's
+MDF algorithm; `backend/audio/reference_capture.py`, WASAPI loopback
+capture via PyAudioWPatch on Windows).
+
+**Windows setup note:** the `speexdsp` Python package this depends on
+cannot be installed with a plain `pip install` on Windows — there's no
+prebuilt wheel and it needs a small manual build chain (SWIG, a
+vcpkg-built `libspeexdsp`, a patched upstream `setup.py`, two files
+copied in by hand). See the comment block above `speexdsp` in
+`backend/requirements.txt` for the exact steps; this is why it's
+deliberately not just listed as a normal requirement.
+
+If AEC ever makes a call sound worse than leaving it off, disable it via
+the same dropdown — the rest of the pipeline (mic → conversion → virtual
+mic) is unaffected either way.
+
+## 7. Building a Windows installer
 
 From `frontend/`, with Rust and Node installed on the Windows machine:
 
@@ -309,7 +352,7 @@ this build produces the frontend shell only; packaging the Python backend
 into the installer (e.g. via PyInstaller, invoked as a sidecar binary) is a
 follow-up step, not yet wired up.
 
-## 7. Error states
+## 8. Error states
 
 The backend reports structured errors over the websocket
 (`{"type": "error", "kind": ..., "message": ...}`) for every failure mode

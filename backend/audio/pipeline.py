@@ -197,6 +197,14 @@ class AudioPipeline:
         # does. The callback itself must stay allocation/computation-light.
         self._reference_queue: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
 
+    @property
+    def is_running(self) -> bool:
+        """Public accessor for the server layer -- e.g. to gate whether a
+        PortAudio device rescan is safe to do right now (see
+        devices.rescan) without reaching into the private _running Event
+        directly."""
+        return self._running.is_set()
+
     def _resolve_device_index(self, device: int, expected_name: str | None, want_input: bool) -> int:
         """PortAudio device indices have been observed to shift between when
         the frontend fetched its device list and when Start is actually
@@ -454,6 +462,22 @@ class AudioPipeline:
                 # rather than hardcoding by OS, since that's what actually
                 # determines seed-vc-realtime's own inference speed -- it
                 # auto-selects cuda > mps > cpu the same way on every platform.
+                # Lower block_time (down to 0.15s) was tried as a way to
+                # shrink Vertumnus's own conversion delay -- motivated by a
+                # real live finding that WhatsApp Web's own WebRTC echo
+                # canceller seemed to recover when that delay dropped low
+                # enough (see audio/aec.py's module docstring for the
+                # mechanism). But every value below the upstream 0.3s
+                # default that was tried also made real-conversation audio
+                # noticeably worse in ways later live testing kept
+                # surfacing (VAD-gate cutouts at 0.15s, plus continued
+                # reports of messy/cut-off audio even after that was
+                # addressed) -- reverted to the plain upstream default,
+                # which many hours of earlier testing this session never
+                # produced these complaints on. If WhatsApp Web's own echo
+                # cancellation needs revisiting, that should go through
+                # AudioPipeline's own enable_aec()/disable_aec(), not
+                # through destabilizing this engine's own tuning.
                 default_block_time = 0.3 if self.torch_device.type == "cuda" else 1.5
                 self.converter = SeedVCRealtimeConverter(
                     reference_audio_path=reference_audio_path,

@@ -4,6 +4,35 @@ scipy
 librosa==0.10.2
 soundfile
 sounddevice
+PyAudioWPatch; sys_platform == "win32"  # Windows-only WASAPI loopback capture for
+                                        # echo-cancellation reference audio (see
+                                        # audio/reference_capture.py) -- plain
+                                        # sounddevice/PortAudio has no WASAPI
+                                        # loopback support at all.
+#
+# `speexdsp` (audio/aec.py's echo-cancellation engine, SpeexDSP's MDF
+# algorithm) is DELIBERATELY NOT listed here -- `pip install speexdsp` does
+# not work out of the box on Windows and there is no prebuilt wheel. It
+# needs, in order:
+#   1. SWIG (`winget install SWIG.SWIG`) -- the PyPI package's setup.py
+#      shells out to swig.exe to generate its C++ wrapper.
+#   2. The actual libspeexdsp C library + headers, which the PyPI package
+#      does NOT bundle -- built via vcpkg: `vcpkg install speexdsp:x64-windows`
+#      (needs a working MSVC toolchain; this machine's came from Visual
+#      Studio Build Tools, already required for Tauri's own Rust build).
+#   3. A patch to the upstream `speexdsp-python` (github.com/xiongyihui/
+#      speexdsp-python) source: its setup.py hardcodes
+#      `libraries = ['speexdsp', 'stdc++']` -- `stdc++` is a GCC/Linux
+#      convention with no MSVC equivalent (MSVC links its C++ runtime
+#      automatically) and the link step fails without removing it on
+#      win32. Clone the repo, patch setup.py, then `pip install .` with
+#      vcpkg's include/lib dirs added to INCLUDE/LIB before invoking pip.
+#   4. Two files setup.py's own install doesn't correctly place, copied in
+#      by hand afterward: the SWIG-generated `src/speexdsp.py` wrapper
+#      (packaging bug -- never gets copied into site-packages) and
+#      vcpkg's `libspeexdsp.dll` (the compiled `.pyd` needs it sitting
+#      next to itself at import time, since vcpkg builds it as a shared,
+#      not static, library).
 pedalboard
 faiss-cpu
 praat-parselmouth

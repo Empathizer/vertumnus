@@ -56,6 +56,23 @@ MAX_PLAUSIBLE_LATENCY_S = 5.0
 # (1x0 and 400x140)". Measured: 40ms fails, 60ms works.
 MIN_VAD_CHUNK_MS = 60
 
+# How long to keep "vc" mode's output gate open after the VAD reports a
+# segment end, before requiring a fresh segment-start to re-open it. Raised
+# from upstream's 0.5s during block_time tuning that was later fully
+# reverted (see pipeline.py's default_block_time) -- left in place since
+# it's a low-risk, self-contained change independent of that revert (it can
+# only keep the gate open LONGER, never closes it faster, so it has no
+# plausible path to causing garbled/messy audio) and was never itself
+# implicated in the live cutout/messiness reports: an isolated objective
+# test fed real paused speech through the actual converter and confirmed 0
+# cutouts across every pause in the test file at this hold length. A
+# completely ordinary conversational pause (breath, hesitation) routinely
+# exceeds upstream's 0.5s, closing the gate and requiring FunASR's
+# streaming segment-start detection to reliably re-fire before the next
+# word is heard -- this just avoids needing that re-detection at all for
+# anything shorter than a real between-sentences silence.
+VAD_GATE_HOLD_SECONDS = 1.5
+
 class RealtimeVCConfig:
     def __init__(self):
         self.reference_audio_path = ""
@@ -926,7 +943,7 @@ class RealtimeVCEngine:
         if self.vad_pos_start:
             self.vad_speech_detected = True
         else:
-            if self.vad_speech_detected and (time.time() - self.last_vad_end_time > 0.5):
+            if self.vad_speech_detected and (time.time() - self.last_vad_end_time > VAD_GATE_HOLD_SECONDS):
                 self.vad_speech_detected = False
 
         if not self.vad_pos_start and not self.vad_speech_detected:
