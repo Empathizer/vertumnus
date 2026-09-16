@@ -26,7 +26,7 @@ import sounddevice as sd
 import torch
 
 from audio import devices as devices_module
-from audio.aec import EchoCanceller
+from audio.aec import AECNotAvailableError, EchoCanceller
 from audio.dsp_chain import EffectChain, MicNoiseGate
 from audio import reference_capture
 from audio import system_default_mic
@@ -786,7 +786,11 @@ class AudioPipeline:
             raise PipelineError("device_not_found", f"Failed to open AEC reference device: {e}") from e
         self._reference_stream = stream
         self._reference_resampler = OutputResampleBuffer(in_sr=ref_samplerate, out_sr=samplerate)
-        self._aec = EchoCanceller(sample_rate=samplerate)
+        try:
+            self._aec = EchoCanceller(sample_rate=samplerate)
+        except AECNotAvailableError as e:
+            self.disable_aec()
+            raise PipelineError("model_not_found", str(e)) from e
         try:
             self._start_stream_with_retry(self._reference_stream, "AEC reference")
         except PipelineError:

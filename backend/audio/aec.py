@@ -40,7 +40,23 @@ warrant swapping the whole algorithm rather than continuing to patch it:
    hand-rolled and self-verified against one machine's live testing.
 """
 import numpy as np
-import speexdsp
+
+try:
+    # speexdsp is a SWIG wrapper around libspeexdsp -- the C library itself
+    # isn't a pip-installable wheel and has to be built/present separately
+    # (see backend's setup notes for how this was done on Windows via
+    # vcpkg). Deferred/optional so importing this module -- and therefore
+    # pipeline.py, and therefore the whole backend -- doesn't hard-fail on
+    # a machine that hasn't done that native build (e.g. this project's
+    # macOS dev machine): AEC just isn't available there until it is,
+    # rather than nothing in the app working at all.
+    import speexdsp
+except ImportError:
+    speexdsp = None
+
+
+class AECNotAvailableError(Exception):
+    pass
 
 
 class SpeexMDFAEC:
@@ -72,6 +88,12 @@ class SpeexMDFAEC:
     _MAX_MAKEUP_GAIN = 5.0  # cap so near-silence (tiny denominator) can't runaway-amplify
 
     def __init__(self, frame_size: int, filter_length: int, sample_rate: int):
+        if speexdsp is None:
+            raise AECNotAvailableError(
+                "Echo cancellation needs the speexdsp package, which needs libspeexdsp "
+                "(a native C library, not a pip-installable wheel) built and present on "
+                "this machine -- see backend's setup notes for how this was done on Windows."
+            )
         self.frame_size = frame_size
         self.filter_length = filter_length
         self.sample_rate = sample_rate
