@@ -14,168 +14,139 @@ whole effect by itself). This does that cancellation ourselves, upstream of
 conversion, given a reference signal of whatever's actually being played to
 the user (see reference_capture.py for how that's captured).
 
-Engine: SpeexDSP's echo canceller (MDF -- Multi-Delay Filter), via the
-`speexdsp` Python package (a SWIG wrapper around libspeexdsp; the actual C
-library must be present separately -- see backend's setup notes for how it
-was built on Windows via vcpkg, since neither is on PyPI as a
-prebuilt-everything wheel). This replaces an earlier hand-rolled frequency-
-domain block-NLMS implementation, which had two problems serious enough to
-warrant swapping the whole algorithm rather than continuing to patch it:
-
-1. That design tied "how much echo-path delay/reverb it can model" directly
-   to "how large a chunk must be captured before ANY output can leave" (a
-   single analysis block IS both the filter length and the buffering unit).
-   Real-time echo cancellation needs to add ~40ms or less to stay
-   imperceptible; that design's window was already reduced once to 0.15s
-   just to fix a live echo complaint, and still added 3-4x the acceptable
-   latency, confirmed reported as noticeably-worse call delay in the field.
-2. It produced a real, confirmed-live overshoot bug (12x amplification
-   on far-end signal onset after a quiet stretch, from a leaky power
-   estimate still being stale/small right when a burst starts) -- a classic
-   naive-NLMS failure mode. MDF's whole design point is decoupling frame
-   size (kept small, e.g. 10-20ms, for latency) from filter_length (the
-   actual echo-tail reach, e.g. a few hundred ms) -- exactly the two
-   things the old design conflated -- and it's a mature, widely-deployed
-   algorithm (used in real VoIP/embedded products), not something
-   hand-rolled and self-verified against one machine's live testing.
+Algorithm: overlap-save, gradient-constrained block NLMS in the frequency
+domain (a.k.a. FDAF/FLMS) -- the standard efficient way to run an adaptive
+filter long enough to cover a realistic leak-path delay plus room/device
+reverberation tail (can be hundreds of ms, i.e. thousands of taps at audio
+sample rates) in real time; a naive per-sample time-domain LMS loop over
+that many taps could not keep up in Python. One call to process() handles
+exactly one block; the adaptive filter's length equals the block size, so
+whatever block size the caller chooses IS the maximum leak-path delay this
+can model -- see EchoCanceller below for why callers should NOT just reuse
+whatever block size their voice-conversion engine happens to use.
 """
 import numpy as np
-import speexdsp
 
 
-class SpeexMDFAEC:
-    """Wraps one speexdsp.EchoCanceller instance. `frame_size` samples in,
-    `frame_size` samples out, per call to process() -- unlike the old
-    block-NLMS design, frame_size here is deliberately small (an
-    imperceptible-latency processing unit); `filter_length` is the
-    separate knob for how much echo-path memory (delay + reverb tail) the
-    filter can model, independent of frame_size. Reference and near-end
-    frames must already be the same length (== frame_size) and
-    time-aligned (same sample rate, no relative offset beyond what the
-    adaptive filter itself can absorb)."""
+class FrequencyDomainAEC:
+    """Single-partition overlap-save block NLMS. `block_size` samples in,
+    `block_size` samples out, per call to process(); reference and near-end
+    blocks must already be the same length and time-aligned (same sample
+    rate, no relative offset beyond what the adaptive filter itself can
+    absorb)."""
 
-    # Confirmed empirically (ground-truth synthetic test + real device
-    # capture): raw speex_echo_cancellation() output alone comes out at a
-    # consistent ~1/3 the level of the near-end input, REGARDLESS of
-    # far-end level (even with far ~silent, i.e. nothing to cancel) --
-    # confirmed to be a plain gain artifact, not a content/correlation
-    # problem (speech correlation with the clean original stayed high,
-    # 0.89, at this same reduced level). The library's own paired fix for
-    # this (speex_preprocess_run() for residual-echo suppression) was
-    # tried and made things categorically worse -- it destroyed near-end
-    # speech content entirely (correlation ~0) even with denoise/AGC/VAD/
-    # dereverb all explicitly disabled, in this library version/build (see
-    # echo_canceller.cpp's history). A simple smoothed makeup gain,
-    # applied here instead, fixes the actual observed problem (level)
-    # without touching the part that was already working well (content).
-    _GAIN_SMOOTHING = 0.05  # EMA weight per call; low-pass over ~20 frames
-    _MAX_MAKEUP_GAIN = 5.0  # cap so near-silence (tiny denominator) can't runaway-amplify
-
-    def __init__(self, frame_size: int, filter_length: int, sample_rate: int):
-        self.frame_size = frame_size
-        self.filter_length = filter_length
-        self.sample_rate = sample_rate
-        self._ec = speexdsp.EchoCanceller.create(
-            frame_size=frame_size, filter_length=filter_length, sample_rate=sample_rate
-        )
-        self._near_rms_avg = 0.0
-        self._out_rms_avg = 0.0
+    # Empirically verified via synthetic-echo testing (see aec_selftest.py):
+    # step=0.5 (a seemingly reasonable NLMS value) reliably diverges here --
+    # traced to the power estimate starting at zero and taking ~50 blocks to
+    # "warm up" through the leaky average below, so the earliest updates
+    # divide by a badly underestimated power and overshoot massively before
+    # the average catches up. step=0.1 stayed stable and converged well
+    # below the raw echo floor across every tested step (0.5/0.2/0.05/0.01).
+    def __init__(self, block_size: int, step: float = 0.1, reg: float = 1e-6, leak: float = 0.98,
+                 weight_decay: float = 0.9999, max_weight_norm: float = 1e6):
+        self.n = block_size
+        self.step = step
+        self.reg = reg
+        self.leak = leak
+        self.weight_decay = weight_decay
+        self.max_weight_norm = max_weight_norm
+        self._w_freq = np.zeros(block_size + 1, dtype=np.complex128)
+        self._far_prev = np.zeros(block_size, dtype=np.float64)
+        self._power = np.zeros(block_size + 1, dtype=np.float64)
+        self._power_initialized = False
 
     def process(self, near: np.ndarray, far: np.ndarray) -> np.ndarray:
-        # speexdsp's C API speaks 16-bit PCM bytes, not float32 -- scale
-        # into int16 range and clip (audio here should already be within
-        # [-1, 1], but a converter/effects-chain bug upstream producing a
-        # brief out-of-range sample must not become an int16 wraparound,
-        # which would sound far worse than clipping).
-        near_i16 = np.clip(near * 32767.0, -32768, 32767).astype(np.int16)
-        far_i16 = np.clip(far * 32767.0, -32768, 32767).astype(np.int16)
-        out_bytes = self._ec.process(near_i16.tobytes(), far_i16.tobytes())
-        out = np.frombuffer(out_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        n = self.n
+        far_hist = np.concatenate([self._far_prev, far.astype(np.float64)])
+        self._far_prev = far.astype(np.float64)
 
-        near_rms = float(np.sqrt(np.mean(near.astype(np.float64) ** 2)))
-        out_rms = float(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+        X = np.fft.rfft(far_hist, 2 * n)
+        y_hat = np.fft.irfft(X * self._w_freq, 2 * n)[n:]
+        e = near.astype(np.float64) - y_hat
 
-        # Makeup gain: smoothed so it tracks the underlying attenuation
-        # characteristic rather than chasing per-frame noise, then clamped
-        # so it can't blow up during near-silence stretches where both
-        # rms's are tiny and their ratio is meaningless.
-        a = self._GAIN_SMOOTHING
-        self._near_rms_avg = (1 - a) * self._near_rms_avg + a * near_rms
-        self._out_rms_avg = (1 - a) * self._out_rms_avg + a * out_rms
-        if self._out_rms_avg > 1e-6:
-            makeup_gain = min(self._MAX_MAKEUP_GAIN, max(1.0, self._near_rms_avg / self._out_rms_avg))
+        # Gradient-constrained NLMS update (Haykin-style block-frequency-
+        # domain LMS): padding the error with N leading zeros before its FFT,
+        # and zeroing the back half of the resulting time-domain gradient
+        # before converting it back, keeps the update mathematically
+        # equivalent to a proper N-tap linear (not circular) convolution
+        # filter -- skipping this constraint is a common AEC bug that lets
+        # the filter chase circular-convolution wraparound artifacts instead
+        # of the actual echo path.
+        e_padded = np.concatenate([np.zeros(n), e])
+        E = np.fft.rfft(e_padded, 2 * n)
+        power = np.abs(X) ** 2
+        if not self._power_initialized:
+            # Seed with the first block's actual power instead of leaking up
+            # from zero -- see the step/divergence note above.
+            self._power = power.copy()
+            self._power_initialized = True
         else:
-            makeup_gain = 1.0
-        out = np.clip(out * makeup_gain, -1.0, 1.0).astype(np.float32)
-        out_rms = float(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+            self._power = self.leak * self._power + (1 - self.leak) * power
+        grad_freq = np.conj(X) * E / (self._power + self.reg)
+        grad_time = np.fft.irfft(grad_freq, 2 * n)
+        grad_time[n:] = 0.0
+        grad_freq_constrained = np.fft.rfft(grad_time, 2 * n)
+        # weight_decay: a small leak on the filter itself (standard "leaky
+        # NLMS" practice) so any transient overshoot decays back down
+        # instead of accumulating indefinitely under real, non-stationary
+        # audio (silence, clipping, near-zero-variance stretches) that a
+        # clean synthetic test signal doesn't exercise.
+        self._w_freq = self.weight_decay * self._w_freq + self.step * grad_freq_constrained
 
-        # Output sanity check: cheap insurance carried over from the old
-        # implementation's hard-won lesson (a confirmed-live 12x
-        # amplification overshoot) -- MDF is far more mature/stable than
-        # that hand-rolled filter, but a cancellation stage's one hard
-        # requirement is still to never make the call WORSE than not
-        # running at all. If a block's output is clearly louder than the
-        # input itself, that's the filter fighting the signal, not
-        # cancelling it; fall back to the uncancelled input rather than
-        # emit it.
-        if out_rms > 2.5 * near_rms + 1e-3:
+        # Divergence safety net: a live audio path can't just emit whatever
+        # a runaway filter produces indefinitely -- if it ever blows up
+        # anyway (e.g. a genuinely pathological reference signal), reset to
+        # a known-good silent filter and let it re-adapt from scratch rather
+        # than feeding growing garbage into the call.
+        w_norm = np.linalg.norm(self._w_freq)
+        if not np.isfinite(w_norm) or w_norm > self.max_weight_norm:
             self.reset()
             return near.astype(np.float32)
 
-        return out
+        return e.astype(np.float32)
 
     def reset(self) -> None:
-        # No explicit reset in speexdsp's exposed API -- a fresh instance
-        # is the documented-equivalent way to discard adapted filter state.
-        self._ec = speexdsp.EchoCanceller.create(
-            frame_size=self.frame_size, filter_length=self.filter_length, sample_rate=self.sample_rate
-        )
-        self._near_rms_avg = 0.0
-        self._out_rms_avg = 0.0
+        self._w_freq[:] = 0.0
+        self._far_prev[:] = 0.0
+        self._power[:] = 0.0
+        self._power_initialized = False
 
 
-# Deliberately small and decoupled from filter_length (see module
-# docstring) -- this is the actual per-call processing unit, and directly
-# bounds how much latency AEC adds. 20ms is a standard frame size for
-# speex-family processors (small enough to stay well under the ~40ms
-# imperceptible-latency budget even after buffering overhead, large enough
-# to be a sane FFT/filter unit).
-_FRAME_SECONDS = 0.02
-
-# How much echo-path memory (leak delay + room/device reverb tail) the
-# filter can model -- unlike the old design, this does NOT add latency by
-# itself; it only costs more CPU per frame. 300ms comfortably covers a
-# direct acoustic leak plus a reasonable amount of reverb, well above what
-# a normal room/earbuds/speaker leak path actually needs.
-_FILTER_SECONDS = 0.3
+# Vertumnus's own engines pick their processing block size for conversion-
+# quality/throughput reasons (RVC: ~0.25s: Seed-VC: 0.15-1.5s depending on
+# hardware) -- none of that has anything to do with how long a leak path's
+# delay + reverb tail actually is, and reusing whatever block size happens
+# to be active would make the AEC's reach change engine-to-engine for no
+# acoustic reason. Runs its own fixed-length analysis window instead,
+# buffering whatever chunk sizes the caller happens to push.
+_AEC_WINDOW_SECONDS = 0.35
 
 
 class EchoCanceller:
-    """Wraps SpeexMDFAEC with its own internal buffering so callers can push
-    near-end/far-end audio in whatever chunk sizes they already have
-    (matching AudioPipeline's existing push-now/pop-when-ready patterns --
-    see OutputResampleBuffer) instead of needing to pre-align both streams
-    into the AEC's own fixed frame size themselves.
+    """Wraps FrequencyDomainAEC with its own internal buffering so callers
+    can push near-end/far-end audio in whatever chunk sizes they already
+    have (matching AudioPipeline's existing push-now/pop-when-ready patterns
+    -- see OutputResampleBuffer) instead of needing to pre-align both
+    streams into the AEC's own fixed analysis window themselves.
 
     process() always returns exactly len(near) samples immediately -- this
     sits in AudioPipeline's real-time worker loop, which cannot block or
-    skip a cycle waiting for a future frame to fill. For roughly the first
-    frame_seconds of audio (before the very first AEC frame has been
-    processed), it passes near-end audio through UNCHANGED rather than
-    stalling -- a one-time startup ramp-up of ~20ms, not a per-call
-    stutter; every call after that returns genuinely echo-cancelled audio.
+    skip a cycle waiting for a future analysis window to fill. For roughly
+    the first `window_seconds` of audio (before the very first AEC block has
+    been processed), it passes near-end audio through UNCHANGED rather than
+    stalling -- a one-time startup ramp-up with no cancellation yet, not a
+    per-call stutter; every call after that returns genuinely echo-cancelled
+    audio.
     """
 
-    def __init__(self, sample_rate: int, frame_seconds: float = _FRAME_SECONDS,
-                 filter_seconds: float = _FILTER_SECONDS):
-        self.block_size = max(1, round(sample_rate * frame_seconds))
-        filter_length = max(self.block_size, round(sample_rate * filter_seconds))
-        self._aec = SpeexMDFAEC(self.block_size, filter_length, sample_rate)
+    def __init__(self, sample_rate: int, window_seconds: float = _AEC_WINDOW_SECONDS, **aec_kwargs):
+        self.block_size = max(1, round(sample_rate * window_seconds))
+        self._aec = FrequencyDomainAEC(self.block_size, **aec_kwargs)
         self._near_buf = np.zeros(0, dtype=np.float32)
         self._far_buf = np.zeros(0, dtype=np.float32)
         self._out_buf = np.zeros(0, dtype=np.float32)
-        # Mirrors near-end audio until the first AEC frame resolves, purely
-        # as a same-length startup passthrough -- capped at 2 frames since
+        # Mirrors near-end audio until the first AEC block resolves, purely
+        # as a same-length startup passthrough -- capped at 2 windows since
         # it's never needed again once _out_buf production catches up.
         self._raw_fallback_buf = np.zeros(0, dtype=np.float32)
 
