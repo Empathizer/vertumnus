@@ -28,11 +28,13 @@ set "SEEDVC_PY=3.10"
 if /i "%VERTUMNUS_GPU%"=="amd" set "SEEDVC_PY=3.12"
 
 echo === Checking for Python %SEEDVC_PY% ===
-py -%SEEDVC_PY% --version >nul 2>&1
+REM Checks the version Python prints, not py.exe's exit code - see
+REM tools\check_python.bat for why "py -X.Y --version" isn't reliable.
+call "%~dp0..\tools\check_python.bat" %SEEDVC_PY%
 if errorlevel 1 (
     echo ERROR: Python %SEEDVC_PY% not found via "py -%SEEDVC_PY%".
-    echo Install it with:  winget install --id Python.Python.%SEEDVC_PY% -e
-    echo then reopen this terminal and re-run this script.
+    echo Install it with "py install %SEEDVC_PY%" ^(newer Python Install Manager^)
+    echo or "winget install --id Python.Python.%SEEDVC_PY% -e", then re-run.
     exit /b 1
 )
 
@@ -48,10 +50,11 @@ if exist venv\Scripts\python.exe (
 if not exist venv\Scripts\python.exe (
     echo === Creating venv with Python %SEEDVC_PY% ===
     py -%SEEDVC_PY% -m venv venv
-    if errorlevel 1 (
-        echo ERROR: venv creation failed.
-        exit /b 1
-    )
+)
+REM Check the result, not the exit code - same py.exe caveat as above.
+if not exist venv\Scripts\python.exe (
+    echo ERROR: venv creation failed.
+    exit /b 1
 )
 
 call venv\Scripts\activate.bat

@@ -10,17 +10,21 @@ REM where it's invoked from (e.g. called from the root setup.bat via
 REM "call backend\setup.bat" without a preceding cd).
 cd /d "%~dp0"
 
-echo === Checking for Python 3.10 launcher ===
-py -3.10 --version
+echo === Checking for Python 3.10 ===
+REM Checks the version Python prints, not py.exe's exit code - see
+REM tools\check_python.bat for why "py -3.10 --version" isn't reliable.
+call "%~dp0..\tools\check_python.bat" 3.10
 if errorlevel 1 (
-    echo ERROR: Python 3.10 not found via "py -3.10". Install Python 3.10.11 from python.org
-    echo and make sure the "py" launcher is on PATH, then re-run this script.
+    echo ERROR: Python 3.10 not found via "py -3.10". Install it with
+    echo "py install 3.10" ^(newer Python Install Manager^) or from
+    echo https://www.python.org/downloads/release/python-31011/ then re-run.
     exit /b 1
 )
 
 echo === Creating venv ===
 py -3.10 -m venv venv
-if errorlevel 1 (
+REM Check the result, not the exit code - same py.exe caveat as above.
+if not exist venv\Scripts\python.exe (
     echo ERROR: venv creation failed.
     exit /b 1
 )

@@ -33,27 +33,42 @@ if errorlevel 1 (
 )
 
 echo === Checking Python 3.10 ===
-py -3.10 --version >nul 2>&1
-if errorlevel 1 (
-    echo Python 3.10 not found - installing via winget...
-    winget install --id Python.Python.3.10 -e --accept-source-agreements --accept-package-agreements
-    if errorlevel 1 (
-        echo WARNING: winget install of Python 3.10 failed. Install manually
-        echo from https://www.python.org/downloads/release/python-31011/
-        echo ^(check "Add python.exe to PATH" during install^), then re-run this script.
-        exit /b 1
-    )
-    echo Python 3.10 installed. Close and reopen this terminal so PATH picks
-    echo it up, then re-run this script to continue.
-    exit /b 0
-) else (
+call tools\check_python.bat 3.10
+if not errorlevel 1 (
     echo Python 3.10 already present.
+    goto :py310_done
 )
+echo Python 3.10 not found - installing...
+call tools\install_python.bat 3.10
+if errorlevel 2 goto :reopen_terminal
+if errorlevel 1 (
+    echo WARNING: installing Python 3.10 failed. Install it manually, e.g.
+    echo "py install 3.10" or https://www.python.org/downloads/release/python-31011/
+    echo then re-run this script.
+    exit /b 1
+)
+:py310_done
 
 echo === Detecting GPU ===
 call tools\detect_gpu.bat
 
 if /i not "%VERTUMNUS_GPU%"=="amd" goto :py312_done
+echo === Checking Python 3.12 (AMD GPU: Seed-VC's ROCm PyTorch needs it) ===
+call tools\check_python.bat 3.12
+if not errorlevel 1 (
+    echo Python 3.12 already present.
+    goto :py312_done
+)
+echo Python 3.12 not found - installing...
+call tools\install_python.bat 3.12
+if errorlevel 2 goto :reopen_terminal
+if errorlevel 1 (
+    echo WARNING: installing Python 3.12 failed. Install it manually, e.g.
+    echo "py install 3.12" or https://www.python.org/downloads/ - for the current
+    echo user only, to a path without spaces - then re-run this script.
+    exit /b 1
+)
+:py312_done
 echo === Checking Python 3.12 (AMD GPU: Seed-VC's ROCm PyTorch needs it) ===
 py -3.12 --version >nul 2>&1
 if not errorlevel 1 (
@@ -198,3 +213,9 @@ echo   Terminal 1: cd backend ^&^& venv\Scripts\activate.bat ^&^& python -m serv
 echo   Terminal 2: cd frontend ^&^& npm run tauri dev
 echo ============================================================
 endlocal
+exit /b 0
+
+:reopen_terminal
+echo Python installed. Close and reopen this terminal so PATH picks it up,
+echo then re-run this script to continue.
+exit /b 0
