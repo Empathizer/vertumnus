@@ -51,6 +51,38 @@ def check_seedvc_available() -> None:
         )
 
 
+_seedvc_has_gpu_cache: bool | None = None
+
+
+def seedvc_has_fast_gpu() -> bool:
+    """Whether seed-vc-realtime's OWN venv can see a CUDA-API GPU.
+
+    Asked of that venv directly rather than inferred from this process's
+    torch, because the two can differ: on an AMD Radeon machine the backend
+    venv is a CPU-only torch (Python 3.10 for fairseq, which AMD's ROCm
+    wheels don't support) while seed-vc-realtime's venv has a ROCm torch on
+    Python 3.12 -- and ROCm torch reports through torch.cuda just like an
+    NVIDIA build. Cached for the process lifetime: the venv's torch build
+    doesn't change while the backend is running.
+    """
+    global _seedvc_has_gpu_cache
+    if _seedvc_has_gpu_cache is not None:
+        return _seedvc_has_gpu_cache
+    result = False
+    if SEEDVC_VENV_PYTHON.is_file():
+        try:
+            out = subprocess.run(
+                [str(SEEDVC_VENV_PYTHON), "-c",
+                 "import torch; print(torch.cuda.is_available())"],
+                capture_output=True, text=True, timeout=60,
+            )
+            result = out.returncode == 0 and out.stdout.strip().endswith("True")
+        except (OSError, subprocess.SubprocessError):
+            result = False
+    _seedvc_has_gpu_cache = result
+    return result
+
+
 # realtime_vc_engine.py only ever reads ONE reference file and only uses the
 # first `max_prompt_length` seconds of it (see its reference_wav loading) --
 # giving it several short files back-to-back as one clip lets that window

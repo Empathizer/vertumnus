@@ -38,6 +38,7 @@ from seedvc_engine.engine import (
     SeedVCNotFoundError,
     SeedVCRealtimeConverter,
     build_combined_reference,
+    seedvc_has_fast_gpu,
 )
 
 logger = logging.getLogger(__name__)
@@ -449,12 +450,13 @@ class AudioPipeline:
                 # come back. This is a slow-hardware workaround, not a universal
                 # improvement -- a real CUDA GPU (e.g. the target RTX 5060 Ti)
                 # should run inference fast enough to not need it, so only apply
-                # it when this process isn't actually running on CUDA. Checked
-                # against self.torch_device (this process's own detected device)
-                # rather than hardcoding by OS, since that's what actually
-                # determines seed-vc-realtime's own inference speed -- it
-                # auto-selects cuda > mps > cpu the same way on every platform.
-                default_block_time = 0.3 if self.torch_device.type == "cuda" else 1.5
+                # it when seed-vc-realtime isn't actually running on a CUDA-API
+                # GPU. Asked of seed-vc-realtime's own venv rather than this
+                # process's self.torch_device: on an AMD Radeon machine this
+                # backend is CPU-only torch while seed-vc-realtime's venv has a
+                # ROCm torch (reported via torch.cuda), so checking our own
+                # device would wrongly force the slow 1.5s block there.
+                default_block_time = 0.3 if seedvc_has_fast_gpu() else 1.5
                 self.converter = SeedVCRealtimeConverter(
                     reference_audio_path=reference_audio_path,
                     diffusion_steps=infer_step if infer_step is not None else 10,

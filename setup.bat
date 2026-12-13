@@ -3,14 +3,15 @@ REM ============================================================
 REM Vertumnus - one-command Windows environment setup.
 REM
 REM Installs every prerequisite we hit real conflicts with during
-REM development (Python 3.10, Node, Rust, ffmpeg), then runs the
-REM backend Python setup and frontend npm install.
+REM development (Python 3.10, Node, Rust, ffmpeg - plus Python 3.12 on
+REM AMD Radeon machines), detects the GPU (tools\detect_gpu.bat), then
+REM runs the backend and Seed-VC Python setups and frontend npm install.
 REM
 REM What this CANNOT safely automate (needs your explicit consent,
 REM shows a driver-install prompt, sometimes wants a reboot):
 REM   - VB-Cable (virtual microphone) - install manually, see below.
-REM   - NVIDIA driver - update manually via GeForce Experience if
-REM     check_gpu.py later reports it's too old.
+REM   - GPU driver - update manually (NVIDIA app / AMD Adrenalin) if
+REM     check_gpu.py later reports a problem.
 REM
 REM IMPORTANT: this has not been run on real Windows hardware yet
 REM (built on macOS, no Windows machine available to test against).
@@ -48,6 +49,29 @@ if errorlevel 1 (
 ) else (
     echo Python 3.10 already present.
 )
+
+echo === Detecting GPU ===
+call tools\detect_gpu.bat
+
+if /i not "%VERTUMNUS_GPU%"=="amd" goto :py312_done
+echo === Checking Python 3.12 (AMD GPU: Seed-VC's ROCm PyTorch needs it) ===
+py -3.12 --version >nul 2>&1
+if not errorlevel 1 (
+    echo Python 3.12 already present.
+    goto :py312_done
+)
+echo Python 3.12 not found - installing via winget...
+winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements
+if errorlevel 1 (
+    echo WARNING: winget install of Python 3.12 failed. Install manually from
+    echo https://www.python.org/downloads/ for the current user only, to a path
+    echo without spaces, then re-run this script.
+    exit /b 1
+)
+echo Python 3.12 installed. Close and reopen this terminal so PATH picks
+echo it up, then re-run this script to continue.
+exit /b 0
+:py312_done
 
 echo === Checking Rust ===
 where cargo >nul 2>&1
@@ -114,12 +138,21 @@ if errorlevel 1 (
 )
 
 echo.
-echo === Setting up Python backend (venv, cu128 torch, dependencies) ===
+echo === Setting up Python backend (venv, torch, dependencies) ===
 call backend\setup.bat
 if errorlevel 1 (
     echo Backend setup reported an error - see output above. Fix and re-run
     echo this script ^(it's safe to re-run; each step checks before acting^).
     exit /b 1
+)
+
+echo.
+echo === Setting up Seed-VC venv (its own torch for this GPU) ===
+call seed-vc-realtime\setup.bat
+if errorlevel 1 (
+    echo Seed-VC setup reported an error - see output above. RVC can still
+    echo work without it. Fix and re-run seed-vc-realtime\setup.bat.
+    set "SEEDVC_SETUP_FAILED=1"
 )
 
 echo.
@@ -142,11 +175,23 @@ echo    it installs a system audio driver and shows a Windows
 echo    security prompt):
 echo    Download and install VB-Cable from https://vb-audio.com/Cable/
 echo.
-echo 2. GPU CHECK - confirm check_gpu.py printed True + "RTX 5060 Ti"
-echo    + "Matmul succeeded" above. If the matmul crashed instead,
-echo    switch to the nightly cu128 line ^(see backend\setup.bat,
-echo    it's commented directly below the stable line^) and re-run
-echo    backend\setup.bat.
+echo 2. GPU CHECK - confirm both check_gpu.py runs above printed
+echo    "GPU CHECK PASSED". Detected GPU type: %VERTUMNUS_GPU%
+if /i "%VERTUMNUS_GPU%"=="nvidia" (
+    echo    If the backend matmul crashed, switch to the nightly cu128 line
+    echo    ^(see backend\setup.bat, right below the stable line^) and re-run it.
+)
+if /i "%VERTUMNUS_GPU%"=="amd" (
+    echo    AMD: Seed-VC runs on your Radeon via ROCm; RVC runs on the CPU.
+    echo    Keep the AMD Adrenalin driver up to date.
+)
+if /i "%VERTUMNUS_GPU%"=="cpu" (
+    echo    No supported GPU found: everything runs on the CPU. Seed-VC will
+    echo    be too slow for real-time; use RVC on this machine.
+)
+if defined SEEDVC_SETUP_FAILED (
+    echo    WARNING: Seed-VC setup FAILED - see its output above.
+)
 echo.
 echo Once both are done, run the app:
 echo   Terminal 1: cd backend ^&^& venv\Scripts\activate.bat ^&^& python -m server.ws_server

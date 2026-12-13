@@ -16,11 +16,30 @@ setup.bat
 ```
 
 This installs everything it can via `winget` (Python 3.10, Rust, Node.js,
-ffmpeg — only whatever's actually missing), then runs the backend Python
-setup (venv, cu128 torch, dependencies, `check_gpu.py`) and `npm install`
-for the frontend. It's safe to re-run — every step checks before acting.
-It may ask you to reopen the terminal once (so a freshly-installed tool's
-PATH takes effect) and re-run itself; just follow what it prints.
+ffmpeg — only whatever's actually missing), detects your GPU
+(`tools\detect_gpu.bat`), then runs the backend Python setup (venv, torch,
+dependencies, `check_gpu.py`), the Seed-VC venv setup
+(`seed-vc-realtime\setup.bat`) and `npm install` for the frontend. It's safe
+to re-run — every step checks before acting. It may ask you to reopen the
+terminal once (so a freshly-installed tool's PATH takes effect) and re-run
+itself; just follow what it prints.
+
+**Which PyTorch gets installed depends on the GPU:**
+
+| GPU | Backend (RVC), Python 3.10 | Seed-VC venv |
+|---|---|---|
+| NVIDIA | cu128 torch, RVC on GPU | Python 3.10, torch 2.11.0 cu128 |
+| AMD Radeon RX 7000 / RX 9000 | CPU torch, RVC on CPU | Python 3.12, AMD ROCm torch for the card's gfx target |
+| Anything else | CPU torch | Python 3.10, CPU torch (too slow for real-time Seed-VC) |
+
+AMD needs Python 3.12 for Seed-VC because AMD's Windows ROCm wheels require
+Python 3.11+, while the backend has to stay on 3.10 for fairseq. ROCm torch
+reports through `torch.cuda`, so Seed-VC uses the Radeon without code
+changes. The AMD path is **not yet confirmed on real hardware** — trust the
+`GPU CHECK PASSED` line at the end of the Seed-VC setup, not this table.
+Keep the AMD Adrenalin driver up to date. To override detection, set
+`VERTUMNUS_GPU=nvidia|amd|cpu` (and for AMD `VERTUMNUS_AMD_GFX`, e.g.
+`gfx1102` for an RX 7600 / 7600 XT) before running the setup.
 
 **Not automated on purpose** (both need your explicit consent/interaction):
 - **VB-Cable** (virtual microphone) — download and install from
@@ -186,7 +205,10 @@ backend's RVC dependencies), talked to over stdin/stdout by
 audio device (mic, virtual mic, monitor) exactly as it does for RVC — the
 subprocess only does the model math for each audio block.
 
-One-time setup:
+One-time setup — on Windows, just run `seed-vc-realtime\setup.bat` (the
+root `setup.bat` already does this). It picks Python and torch for your GPU,
+including AMD Radeon via ROCm (see the table in the quickstart). Manual
+NVIDIA setup, for reference:
 
 ```
 cd seed-vc-realtime

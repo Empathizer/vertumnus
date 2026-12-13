@@ -1,0 +1,4 @@
+# cmd.exe can fail to find goto/call :labels in LF-only batch files -
+# always check them out with Windows (CRLF) line endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf
