@@ -108,6 +108,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo === Downloading Seed-VC models ^(~1.5 GB, first time only^) ===
+REM Done here, with no time limit, so the app's first Start doesn't have to
+REM download them inside its startup window. Resumes if interrupted.
+python download_models.py
+if errorlevel 1 (
+    echo ERROR: model download failed - check the internet connection and
+    echo re-run: venv\Scripts\python.exe download_models.py
+    exit /b 1
+)
+
 echo === Running GPU check for the Seed-VC venv ===
 python ..\backend\check_gpu.py --seedvc --expect %VERTUMNUS_GPU%
 if errorlevel 1 (
