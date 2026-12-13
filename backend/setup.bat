@@ -31,11 +31,12 @@ if not exist venv\Scripts\python.exe (
 
 call venv\Scripts\activate.bat
 
-echo === Setting pip version ===
-REM fairseq==0.12.2 depends on omegaconf<2.1, whose published wheels have
-REM malformed version metadata that pip>=24.1 refuses to resolve. Pin below
-REM that line rather than using the latest pip.
-python -m pip install "pip<24.1"
+echo === Upgrading pip for the PyTorch install ===
+REM Torch goes in with a CURRENT pip: pip 23.x rejects download.pytorch.org's
+REM typing_extensions wheel ("inconsistent Name" metadata), falls back to its
+REM sdist, can't build that from the torch-only index, and the whole torch
+REM install fails. pip is pinned down for fairseq only AFTER torch is in.
+python -m pip install --upgrade pip
 
 echo === Detecting GPU ===
 if not defined VERTUMNUS_GPU call "%~dp0..\tools\detect_gpu.bat"
@@ -66,6 +67,17 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 set "BACKEND_GPU_EXPECT=cpu"
 
 :torch_done
+python -c "import torch" 2>nul
+if errorlevel 1 (
+    echo ERROR: PyTorch install failed - see output above.
+    exit /b 1
+)
+
+echo === Setting pip version ===
+REM fairseq==0.12.2 depends on omegaconf<2.1, whose published wheels have
+REM malformed version metadata that pip>=24.1 refuses to resolve. Pin below
+REM that line rather than using the latest pip.
+python -m pip install "pip<24.1"
 
 echo === Installing remaining backend dependencies ===
 pip install -r requirements.txt
