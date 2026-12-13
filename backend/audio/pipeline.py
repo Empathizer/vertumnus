@@ -44,6 +44,10 @@ from seedvc_engine.engine import (
 logger = logging.getLogger(__name__)
 
 QUEUE_MAXSIZE = 16
+# How many input blocks may wait behind the one being converted before the
+# worker skips ahead to the newest audio (see _worker_loop). Keeps latency
+# bounded at roughly (1 + this) x block_time on top of inference time.
+MAX_INPUT_BACKLOG_BLOCKS = 1
 DEFAULT_SAMPLE_RATE = 48000
 # Used only when no voice model is loaded yet (RVC's own block_time governs
 # block size once a voice is active). 480 (10ms) is too tight a deadline for
@@ -860,6 +864,21 @@ class AudioPipeline:
                 mono = self._in_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+
+            # Never let a backlog turn into permanent delay. Each queued block
+            # is block_time of extra latency (QUEUE_MAXSIZE=16 x 0.3s ~ 5s);
+            # once the queue filled up (e.g. the first few Seed-VC blocks on
+            # an AMD/ROCm GPU are slow while kernels warm up), a converter
+            # that's only modestly faster than real time took ages to drain
+            # it -- confirmed as a steady ~7s delay on an RX 7600 XT even
+            # with 180ms/300ms-block inference. Skip straight to the newest
+            # audio instead: a one-off glitch beats seconds of lag in a call.
+            stale = self._in_queue.qsize() - MAX_INPUT_BACKLOG_BLOCKS
+            for _ in range(max(0, stale)):
+                try:
+                    mono = self._in_queue.get_nowait()
+                except queue.Empty:
+                    break
 
             if needs_resample:
                 # Input arrived at the mic's native rate (see
