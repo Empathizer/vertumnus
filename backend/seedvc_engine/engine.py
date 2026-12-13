@@ -51,36 +51,60 @@ def check_seedvc_available() -> None:
         )
 
 
-_seedvc_has_gpu_cache: bool | None = None
+_seedvc_gpu_kind_cache: str | None = None
 
 
-def seedvc_has_fast_gpu() -> bool:
-    """Whether seed-vc-realtime's OWN venv can see a CUDA-API GPU.
+def seedvc_gpu_kind() -> str:
+    """Which GPU seed-vc-realtime's OWN venv can use: "cuda", "rocm" or "cpu".
 
     Asked of that venv directly rather than inferred from this process's
     torch, because the two can differ: on an AMD Radeon machine the backend
     venv is a CPU-only torch (Python 3.10 for fairseq, which AMD's ROCm
     wheels don't support) while seed-vc-realtime's venv has a ROCm torch on
     Python 3.12 -- and ROCm torch reports through torch.cuda just like an
-    NVIDIA build. Cached for the process lifetime: the venv's torch build
-    doesn't change while the backend is running.
+    NVIDIA build (torch.version.hip tells them apart). Cached for the process
+    lifetime: the venv's torch build doesn't change while the backend runs.
     """
-    global _seedvc_has_gpu_cache
-    if _seedvc_has_gpu_cache is not None:
-        return _seedvc_has_gpu_cache
-    result = False
+    global _seedvc_gpu_kind_cache
+    if _seedvc_gpu_kind_cache is not None:
+        return _seedvc_gpu_kind_cache
+    kind = "cpu"
     if SEEDVC_VENV_PYTHON.is_file():
         try:
             out = subprocess.run(
                 [str(SEEDVC_VENV_PYTHON), "-c",
-                 "import torch; print(torch.cuda.is_available())"],
-                capture_output=True, text=True, timeout=60,
+                 "import torch; print('GPUKIND=' + ('cpu' if not torch.cuda.is_available() "
+                 "else 'rocm' if getattr(torch.version, 'hip', None) else 'cuda'))"],
+                # ROCm torch's first import on Windows can be slow.
+                capture_output=True, text=True, timeout=180,
             )
-            result = out.returncode == 0 and out.stdout.strip().endswith("True")
+            for line in out.stdout.splitlines():
+                if line.startswith("GPUKIND="):
+                    kind = line.split("=", 1)[1].strip()
         except (OSError, subprocess.SubprocessError):
-            result = False
-    _seedvc_has_gpu_cache = result
-    return result
+            kind = "cpu"
+    _seedvc_gpu_kind_cache = kind
+    return kind
+
+
+def seedvc_default_block_time() -> float:
+    """Default seed-vc-realtime block size for this machine, in seconds.
+
+    cuda 0.3s: upstream's own default, confirmed fine on an RTX 5060 Ti.
+    rocm 0.5s: on an RX 7600 XT inference averaged ~180ms per 0.3s block but
+      with spikes past 0.3s, which -- with the pipeline's backlog cap -- were
+      heard as the voice cutting out mid-word. A bigger block gives headroom
+      at ~0.2s more delay.
+    cpu/mps 1.5s: see pipeline.py's comment on slow hardware.
+    VERTUMNUS_SEEDVC_BLOCK_TIME overrides all of these, for tuning.
+    """
+    override = os.environ.get("VERTUMNUS_SEEDVC_BLOCK_TIME")
+    if override:
+        try:
+            return float(override)
+        except ValueError:
+            pass
+    return {"cuda": 0.3, "rocm": 0.5}.get(seedvc_gpu_kind(), 1.5)
 
 
 # realtime_vc_engine.py only ever reads ONE reference file and only uses the

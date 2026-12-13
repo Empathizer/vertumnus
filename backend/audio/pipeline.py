@@ -38,7 +38,7 @@ from seedvc_engine.engine import (
     SeedVCNotFoundError,
     SeedVCRealtimeConverter,
     build_combined_reference,
-    seedvc_has_fast_gpu,
+    seedvc_default_block_time,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ QUEUE_MAXSIZE = 16
 # How many input blocks may wait behind the one being converted before the
 # worker skips ahead to the newest audio (see _worker_loop). Keeps latency
 # bounded at roughly (1 + this) x block_time on top of inference time.
-MAX_INPUT_BACKLOG_BLOCKS = 1
+MAX_INPUT_BACKLOG_BLOCKS = 2
 DEFAULT_SAMPLE_RATE = 48000
 # Used only when no voice model is loaded yet (RVC's own block_time governs
 # block size once a voice is active). 480 (10ms) is too tight a deadline for
@@ -460,7 +460,7 @@ class AudioPipeline:
                 # backend is CPU-only torch while seed-vc-realtime's venv has a
                 # ROCm torch (reported via torch.cuda), so checking our own
                 # device would wrongly force the slow 1.5s block there.
-                default_block_time = 0.3 if seedvc_has_fast_gpu() else 1.5
+                default_block_time = seedvc_default_block_time()
                 self.converter = SeedVCRealtimeConverter(
                     reference_audio_path=reference_audio_path,
                     diffusion_steps=infer_step if infer_step is not None else 10,
